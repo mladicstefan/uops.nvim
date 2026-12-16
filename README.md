@@ -1,23 +1,29 @@
 # uops.nvim
 
-Press `K` on a line of x86 assembly and see what that instruction costs on your CPU:
-latency, throughput, micro-op count and port usage from [uops.info](https://uops.info),
-together with the instruction's definition from your language server.
+Extends Neovim's hover (`vim.lsp.buf.hover()`, bound to `K` by default) for x86 assembly. On an
+instruction line the hover now also shows what that instruction costs on your CPU: latency,
+throughput, micro-op count and port usage from [uops.info](https://uops.info), above the
+definition from your language server.
 
 ```
-`IMUL (R64, R64)` BASE
+`movl` → `MOV_89 (R32, R32)` BASE
 uarch  latency  throughput  uops  ports
-MTL-P  3        1.00        1/1   1*p1
-MTL-E  5        0.50        1     -
+MTL-P  [0;1]    0.16        1/0   -
+MTL-E  0        0.16        1     -
 Intel(R) Core(TM) Ultra 7 155U
-https://uops.info/html-instr/IMUL_R64_R64.html
+https://uops.info/html-instr/MOV_89_R32_R32.html
 ──────────────────────────────────────────────
-imul [x86-64]
-Signed Multiply
+mov [x86-64]
+Move
 ...
 ```
 
-Made for reading compiler output such as `rustc --emit asm`, `gcc -S` and `clang -S`.
+The first line shows the mnemonic as written and the uops.info form it resolved to. uops.info
+uses Intel names, so AT&T spellings are translated: `movl` is `MOV` with 32-bit operands,
+`movzbl` is `MOVZX`, `jne` is `JNZ`, `cltq` is `CDQE`.
+
+Made for reading compiler output such as `rustc --emit asm`, `gcc -S` and `clang -S`, including
+output with demangled symbol names.
 
 ## What it does
 
@@ -28,8 +34,9 @@ Made for reading compiler output such as `rustc --emit asm`, `gcc -S` and `clang
   and the operand types. Both AT&T and Intel syntax work.
 - Fetches data on demand: the instruction list and the table for your microarchitecture only,
   about 1 MB in total, kept in `stdpath("cache")/uops`. The 140 MB XML dump is never downloaded.
-- Appends the hover text of any attached language server, for example
-  [asm-lsp](https://github.com/bergercookie/asm-lsp), so one key shows both definition and cost.
+- Keeps the normal hover: the `textDocument/hover` answer of any attached language server, for
+  example [asm-lsp](https://github.com/bergercookie/asm-lsp), is shown below the timings. Lines
+  that are not instructions get the plain language-server hover.
 
 ## Requirements
 
@@ -64,8 +71,8 @@ require("uops").setup({
 
 | Option | Meaning |
 |--------|---------|
-| `keymap` | Buffer-local normal-mode key for the hover. `false` leaves your mappings alone. |
-| `filetypes` | Filetypes the key is mapped in. |
+| `keymap` | Normal-mode key mapped to `require("uops").hover()` in assembly buffers, replacing `vim.lsp.buf.hover()` there. `false` maps nothing. |
+| `filetypes` | Filetypes that get the mapping. |
 | `uarch` | A uops.info microarchitecture such as `"ZEN4"`, or a list such as `{ "ADL-P", "ADL-E" }`. Overrides detection. |
 
 Microarchitecture names are the ones uops.info uses: `CON WOL NHM WSM SNB IVB HSW BDW SKL SKX KBL
@@ -80,7 +87,23 @@ ZEN4 ZEN5`.
 | `:Uops refresh` | Delete the cache so the next lookup fetches fresh data. |
 | `:checkhealth uops` | Show the detected CPU, the chosen microarchitectures and the cache. |
 
-`require("uops").hover()` is the function behind the key.
+`require("uops").hover()` is the function to map yourself if you set `keymap = false`.
+
+## With asm-lsp
+
+asm-lsp assembles the buffer to produce diagnostics. Compiler output read for study, above all
+demangled output where names such as `std::rt::lang_start::<()>` are not valid symbols, then fills
+with errors. Turn diagnostics off in `~/.config/asm-lsp/.asm-lsp.toml`:
+
+```toml
+[default_config]
+assembler = "gas"
+instruction_set = "x86-64"
+
+[default_config.opts]
+diagnostics = false
+default_diagnostics = false
+```
 
 ## Reading the table
 

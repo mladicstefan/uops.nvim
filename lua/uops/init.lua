@@ -47,7 +47,7 @@ local function sources(cb)
 	end
 end
 
-local function render(hit, tables)
+local function render(insn, hit, tables)
 	local rows = { { "uarch", "latency", "throughput", "uops", "ports" } }
 	for i, arch in ipairs(host.archs) do
 		local c = vim.split(((tables[i][hit.row] or "|||||"):gsub("&le;", "≤")), "|", { plain = true })
@@ -61,7 +61,7 @@ local function render(hit, tables)
 			width[j] = math.max(width[j] or 0, vim.api.nvim_strwidth(row[j]))
 		end
 	end
-	local lines = { ("`%s` %s"):format(hit.form, hit.ext), "```" }
+	local lines = { ("`%s` → `%s` %s"):format(insn.mnemonic, hit.form, hit.ext), "```" }
 	for _, row in ipairs(rows) do
 		for j, cell in ipairs(row) do
 			row[j] = cell .. (" "):rep(width[j] - vim.api.nvim_strwidth(cell))
@@ -94,7 +94,7 @@ local function measurements(line, cb)
 		local hit = forms.match(index, insn, function(row)
 			return tables[1][row] ~= "|||||"
 		end)
-		cb(hit and render(hit, tables) or { ("uops.info: no form matches `%s`"):format(vim.trim(line)) })
+		cb(hit and render(insn, hit, tables) or { ("uops.info: no form matches `%s`"):format(vim.trim(line)) })
 	end)
 end
 

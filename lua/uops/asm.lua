@@ -25,6 +25,8 @@ local prefixes = {
 	data16 = false,
 }
 
+local opening = { ["("] = true, ["["] = true, ["<"] = true, ["{"] = true }
+
 local reg = {}
 for i, n in ipairs({ "ax", "cx", "dx", "bx", "sp", "bp", "si", "di" }) do
 	local low = i <= 4 and n:sub(1, 1) .. "l" or n .. "l"
@@ -61,6 +63,9 @@ local function disp(text)
 end
 
 local function att(s, branch)
+	if branch and s:sub(1, 1) ~= "*" then
+		return { kind = "rel" }
+	end
 	s = s:gsub("^%*", "")
 	if s:sub(1, 1) == "$" then
 		return { kind = "imm", value = tonumber(s:sub(2)) }
@@ -69,10 +74,7 @@ local function att(s, branch)
 	if name then
 		return register(name) or { kind = "reg", name = name }
 	end
-	if branch and not s:find("[(:]") then
-		return { kind = "rel" }
-	end
-	local offset, inner = s:match("^([^(]*)%((.*)%)$")
+	local offset, inner = s:match("^(.*)%(([^()]*)%)$")
 	local base, index, scale = (inner or ""):match("^%s*([^,]*),?%s*([^,]*),?%s*(%d*)")
 	return {
 		kind = "mem",
@@ -85,16 +87,15 @@ local function att(s, branch)
 end
 
 local function intel(s, branch)
-	local inner = s:match("%[(.*)%]")
-	if not inner then
-		local value = tonumber(s)
-		local op = register(s) or (value and { kind = "imm", value = value })
-		if op or branch or s:find("^offset ") then
-			return op or { kind = branch and "rel" or "imm" }
-		end
+	local value = tonumber(s)
+	local op = register(s) or (value and { kind = "imm", value = value })
+	if op or s:find("^offset ") then
+		return op or { kind = "imm" }
+	elseif branch and not s:find("^[%a ]*%[") then
+		return { kind = "rel" }
 	end
 	local mem = { kind = "mem", width = ptr[s:match("^%a+")], scale = 1 }
-	for sign, term in (inner or s):gmatch("([+-]?)%s*([^+-]+)") do
+	for sign, term in (s:match("%[(.*)%]") or s):gmatch("([+-]?)%s*([^+-]+)") do
 		term = vim.trim(term)
 		local a, b = term:match("^(%w+)%s*%*%s*(%w+)$")
 		if a then
@@ -113,14 +114,29 @@ local function intel(s, branch)
 	return mem
 end
 
-local function shield(group)
-	return (group:gsub(",", "\1"))
+local function split(rest)
+	local parts, depth, start = {}, 0, 1
+	for at, char in rest:gmatch("()([%(%)%[%]<>{},])") do
+		if char == "," then
+			if depth == 0 then
+				parts[#parts + 1] = rest:sub(start, at - 1)
+				start = at + 1
+			end
+		elseif opening[char] then
+			depth = depth + 1
+		elseif rest:sub(at - 1, at) ~= "->" then
+			depth = math.max(depth - 1, 0)
+		end
+	end
+	parts[#parts + 1] = rest:sub(start)
+	return parts
 end
 
 function M.parse(line)
 	line = line:lower()
 		:gsub("^(%s*rep%a*);", "%1 ")
-		:gsub("%s*[#;].*$", "")
+		:gsub("^%s*[#;].*$", "")
+		:gsub("%s+[#;].*$", "")
 		:gsub("%s*//.*$", "")
 		:gsub("^%s*[%w_.$@?]+:", "")
 	local prefix
@@ -138,8 +154,8 @@ function M.parse(line)
 	local branch = mnemonic:find("^j") or mnemonic:find("^call") or mnemonic:find("^loop")
 	local syntax = (rest:find("%", 1, true) or rest:sub(1, 1) == "$") and att or intel
 	local ops, zero = {}, false
-	for raw in rest:gsub("%b()", shield):gsub("%b[]", shield):gmatch("[^,]+") do
-		local text = vim.trim((raw:gsub("\1", ","):gsub("%b{}", "")))
+	for _, raw in ipairs(branch and { rest } or split(rest)) do
+		local text = vim.trim((raw:gsub("%b{}", "")))
 		if text ~= "" then
 			local op = syntax(text, branch)
 			op.mask = raw:find("{%%?k%d}") ~= nil

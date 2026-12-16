@@ -57,6 +57,10 @@ local function variants(insn)
 			list[#list + 1] = { key = stem .. (suffix == "l" and "d" or suffix), ops = {} }
 		end
 	end
+	local head, tail = mnemonic:match("^(v?cmp)[%a_]+([ps][sd])$")
+	if head then
+		list[#list + 1] = { key = head .. tail, ops = vim.list_extend(vim.list_extend({}, ops), { { kind = "imm" } }) }
+	end
 	for _, v in ipairs(list) do
 		local mem = v.ops[2]
 		if shifts[v.key] and #v.ops == 1 then
