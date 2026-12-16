@@ -58,6 +58,11 @@ output with demangled symbol names.
 - Neovim 0.12 or newer
 - `curl`
 - Linux on x86 for CPU detection; elsewhere set `uarch`
+- Optional: [asm-lsp](https://github.com/bergercookie/asm-lsp) for the instruction definitions,
+  with its diagnostics off (see [below](#demangled-output-and-asm-lsp-errors))
+- Optional: assembly compiled with debug info (`-g`) for the source lines
+
+`:checkhealth uops` checks each of these.
 
 ## Install
 
@@ -111,7 +116,7 @@ ZEN4 ZEN5`.
 | `:Uops source` | Jump to the source line the current instruction was compiled from. |
 | `:Uops definition` | Jump to the label named on the current line. |
 | `:Uops refresh` | Delete the cache so the next lookup fetches fresh data. |
-| `:checkhealth uops` | Show the detected CPU, the chosen microarchitectures and the cache. |
+| `:checkhealth uops` | Check the requirements: Neovim, `curl`, the detected CPU, the cache, asm-lsp and its diagnostics setting. |
 
 `require("uops").hover()`, `require("uops").source()`, `require("uops").definition()` and
 `require("uops").inline()` are the functions behind them, for your own mappings.
@@ -159,11 +164,13 @@ while n != 1 {
 
 Instructions the compiler generated without a source line (line 0 in the debug info) show none.
 
-## With asm-lsp
+## Demangled output and asm-lsp errors
 
-asm-lsp assembles the buffer to produce diagnostics. Compiler output read for study, above all
-demangled output where names such as `std::rt::lang_start::<()>` are not valid symbols, then fills
-with errors. Turn diagnostics off in `~/.config/asm-lsp/.asm-lsp.toml`:
+If a file of compiler output is full of language-server errors, the cause is asm-lsp's
+diagnostics, not the syntax. asm-lsp assembles the buffer to produce them, and demangled output
+cannot be assembled: names such as `std::rt::lang_start::<()>` are not valid symbols, so nearly
+every line that mentions one is reported. You are reading the file, not writing it, so turn
+diagnostics off in `~/.config/asm-lsp/.asm-lsp.toml`:
 
 ```toml
 [default_config]
@@ -174,6 +181,9 @@ instruction_set = "x86-64"
 diagnostics = false
 default_diagnostics = false
 ```
+
+Hover, timings, label jumps and source lookup all keep working on demangled files.
+`:checkhealth uops` warns while diagnostics are still on.
 
 ## Reading the table
 

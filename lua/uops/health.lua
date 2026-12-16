@@ -1,12 +1,27 @@
 local M = {}
 
+local function read(path)
+	local file = io.open(path)
+	if not file then
+		return ""
+	end
+	local text = file:read("*a")
+	file:close()
+	return text
+end
+
 function M.check()
 	local health, host, dir = vim.health, require("uops").host(), require("uops.data").dir
-	health.start("uops")
-	if vim.net and vim.fn.executable("curl") == 1 then
-		health.ok("vim.net and curl are available")
+	health.start("uops: timings")
+	if vim.net then
+		health.ok("Neovim has vim.net")
 	else
-		health.error("Neovim 0.12+ and curl are required")
+		health.error("Neovim 0.12 or newer is required")
+	end
+	if vim.fn.executable("curl") == 1 then
+		health.ok("curl found")
+	else
+		health.error("curl not found: uops.info data cannot be fetched")
 	end
 	if host.archs then
 		health.ok(("%s -> %s"):format(host.name or "uarch override", table.concat(host.archs, ", ")))
@@ -16,7 +31,29 @@ function M.check()
 	if host.name and vim.env.SSH_CONNECTION then
 		health.warn("SSH session: the detected CPU is the remote host's, not your local machine's")
 	end
-	health.info(("%d cached file(s) in %s"):format(#vim.fn.glob(dir .. "/*.csv", false, true), dir))
+	local cached = #vim.fn.glob(dir .. "/*.csv", false, true)
+	health.info(("%d cached file(s) in %s%s"):format(cached, dir, cached == 0 and ", fetched on first use" or ""))
+
+	health.start("uops: definitions")
+	if vim.fn.executable("asm-lsp") == 0 then
+		return health.warn(
+			"asm-lsp not found: the hover shows timings without instruction definitions",
+			"cargo install asm-lsp, then enable it with vim.lsp.enable()"
+		)
+	end
+	health.ok("asm-lsp found")
+	local path =
+		vim.fs.joinpath(vim.env.XDG_CONFIG_HOME or vim.fs.joinpath(vim.env.HOME, ".config"), "asm-lsp/.asm-lsp.toml")
+	if read(path):find("%f[%w_]diagnostics%s*=%s*false") then
+		health.ok("asm-lsp diagnostics are off in " .. path)
+	else
+		health.warn("asm-lsp diagnostics are on: demangled compiler output fills with assembler errors", {
+			"Add to " .. path .. ":",
+			"[default_config.opts]",
+			"diagnostics = false",
+			"default_diagnostics = false",
+		})
+	end
 end
 
 return M
