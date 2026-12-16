@@ -19,8 +19,15 @@ Move
 ```
 
 The first line shows the mnemonic as written and the uops.info form it resolved to. uops.info
-uses Intel names, so AT&T spellings are translated: `movl` is `MOV` with 32-bit operands,
-`movzbl` is `MOVZX`, `jne` is `JNZ`, `cltq` is `CDQE`.
+uses Intel names, so AT&T spellings are translated, and the hover says how on the next line:
+
+```
+`andl` → `AND (R32, I8)` BASE
+`andl` is `and` with the AT&T size suffix `l`: 32-bit operands.
+```
+
+The same goes for `movzbl` (`movzx` from 8-bit to 32-bit), `jne` (another name for `jnz`) and
+`cltq` (another name for `cdqe`).
 
 Made for reading compiler output such as `rustc --emit asm`, `gcc -S` and `clang -S`, including
 output with demangled symbol names.
@@ -145,6 +152,7 @@ gcc -O2 -g -S main.c
 ```
 `src/main.rs:20`
 while n != 1 {
+──────────────────────────────────────────────
 `cmpq` → `CMP (R64, I8)` BASE
 ...
 ```

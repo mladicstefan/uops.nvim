@@ -73,7 +73,7 @@ local function cells(i, hit)
 	return c[1], c[3] ~= "" and c[3] or c[2], c[4] ~= "" and c[4] .. "/" .. c[5] or c[5], c[6]
 end
 
-local function render(insn, hit)
+local function render(insn, hit, note)
 	local rows = { { "uarch", "latency", "throughput", "uops", "ports" } }
 	for i, arch in ipairs(host.archs) do
 		rows[#rows + 1] = { arch, cells(i, hit) }
@@ -85,7 +85,9 @@ local function render(insn, hit)
 			width[j] = math.max(width[j] or 0, vim.api.nvim_strwidth(row[j]))
 		end
 	end
-	local lines = { ("`%s` → `%s` %s"):format(insn.mnemonic, hit.form, hit.ext), "```" }
+	local lines = { ("`%s` → `%s` %s"):format(insn.mnemonic, hit.form, hit.ext) }
+	lines[#lines + 1] = note
+	lines[#lines + 1] = "```"
 	for _, row in ipairs(rows) do
 		for j, cell in ipairs(row) do
 			row[j] = cell .. (" "):rep(width[j] - vim.api.nvim_strwidth(cell))
@@ -137,8 +139,8 @@ local function measurements(insn, line, cb)
 		if failure then
 			return cb({ "uops.info unavailable: " .. vim.trim(failure) })
 		end
-		local hit = match(insn)
-		cb(hit and render(insn, hit) or { ("uops.info: no form matches `%s`"):format(vim.trim(line)) })
+		local hit, note = match(insn)
+		cb(hit and render(insn, hit, note) or { ("uops.info: no form matches `%s`"):format(vim.trim(line)) })
 	end)
 end
 
@@ -206,6 +208,9 @@ function M.hover()
 			left = left - 1
 			if left > 0 or vim.api.nvim_get_current_buf() ~= buf then
 				return
+			end
+			if #out > 0 and #parts[1] > 0 then
+				out[#out + 1] = "---"
 			end
 			vim.list_extend(out, parts[1])
 			if #out > 0 and #parts[2] > 0 then

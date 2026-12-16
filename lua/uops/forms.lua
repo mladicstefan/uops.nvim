@@ -42,24 +42,49 @@ local function canon(mnemonic)
 	return mnemonic
 end
 
+local function renamed(mnemonic)
+	local name = canon(mnemonic)
+	return name, name ~= mnemonic and ("`%s` is another name for `%s`."):format(mnemonic, name) or nil
+end
+
 local function variants(insn)
 	local mnemonic, ops = insn.mnemonic, insn.ops
-	local list = { { key = canon(mnemonic), ops = ops } }
-	local sign, from = mnemonic:match("^mov([sz])([bwl])[wlq]$")
+	local name, note = renamed(mnemonic)
+	local list = { { key = name, ops = ops, note = note } }
+	local sign, from, to = mnemonic:match("^mov([sz])([bwl])([wlq])$")
 	if sign then
-		local key = sign == "z" and "movzx" or from == "l" and "movsxd" or "movsx"
-		list[#list + 1] = { key = key, ops = ops, width = bits[from] }
+		name = sign == "z" and "movzx" or from == "l" and "movsxd" or "movsx"
+		note = ("`%s` is `%s` from %d-bit to %d-bit in AT&T spelling."):format(mnemonic, name, bits[from], bits[to])
+		list[#list + 1] = { key = name, ops = ops, width = bits[from], note = note }
 	end
 	local stem, suffix = mnemonic:match("^(%a%w-)([bwlq])$")
 	if stem then
-		list[#list + 1] = { key = canon(stem), ops = ops, width = bits[suffix] }
+		name, note = renamed(stem)
+		list[#list + 1] = {
+			key = name,
+			ops = ops,
+			width = bits[suffix],
+			note = ("`%s` is `%s` with the AT&T size suffix `%s`: %d-bit operands.%s"):format(
+				mnemonic,
+				stem,
+				suffix,
+				bits[suffix],
+				note and " " .. note or ""
+			),
+		}
 		if strings[stem] then
-			list[#list + 1] = { key = stem .. (suffix == "l" and "d" or suffix), ops = {} }
+			name = stem .. (suffix == "l" and "d" or suffix)
+			note = name ~= mnemonic and ("`%s` is the AT&T spelling of `%s`."):format(mnemonic, name) or nil
+			list[#list + 1] = { key = name, ops = {}, note = note }
 		end
 	end
 	local head, tail = mnemonic:match("^(v?cmp)[%a_]+([ps][sd])$")
 	if head then
-		list[#list + 1] = { key = head .. tail, ops = vim.list_extend(vim.list_extend({}, ops), { { kind = "imm" } }) }
+		list[#list + 1] = {
+			key = head .. tail,
+			ops = vim.list_extend(vim.list_extend({}, ops), { { kind = "imm" } }),
+			note = ("`%s` is `%s` with the comparison predicate as an immediate."):format(mnemonic, head .. tail),
+		}
 	end
 	for _, v in ipairs(list) do
 		local mem = v.ops[2]
@@ -166,19 +191,19 @@ function M.index(body)
 end
 
 function M.match(index, insn, measured)
-	local best, top, known
+	local best, top, known, note
 	for _, variant in ipairs(variants(insn)) do
 		for _, entry in ipairs(index[variant.key] or {}) do
 			local points = score(variant, entry, insn)
 			if points then
 				local has = measured(entry.row)
 				if not best or points > top or (points == top and has and not known) then
-					best, top, known = entry, points, has
+					best, top, known, note = entry, points, has, variant.note
 				end
 			end
 		end
 	end
-	return best
+	return best, note
 end
 
 return M

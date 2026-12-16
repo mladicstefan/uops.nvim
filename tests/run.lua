@@ -137,6 +137,25 @@ for line, want in pairs(lines) do
 	check(line, hit and hit.form or false, want)
 end
 
+local notes = {
+	["\tandl\t$8, %ecx"] = "`andl` is `and` with the AT&T size suffix `l`: 32-bit operands.",
+	["\tcmovneq\t%rax, %rcx"] = "`cmovneq` is `cmovne` with the AT&T size suffix `q`: 64-bit operands. "
+		.. "`cmovne` is another name for `cmovnz`.",
+	["\tjne\t.LBB0_2"] = "`jne` is another name for `jnz`.",
+	["\tmovzbl\t%dil, %eax"] = "`movzbl` is `movzx` from 8-bit to 32-bit in AT&T spelling.",
+	["\tcltq"] = "`cltq` is another name for `cdqe`.",
+	["\tcmpunordsd\t%xmm3, %xmm1"] = "`cmpunordsd` is `cmpsd` with the comparison predicate as an immediate.",
+	["\tmovq\t%xmm0, %rax"] = false,
+	["\tmov\trax, qword ptr [rdi + 8]"] = false,
+	["\tvpaddd\t%ymm1, %ymm0, %ymm0"] = false,
+}
+for line, want in pairs(notes) do
+	local _, note = forms.match(index, asm.parse(line), function()
+		return true
+	end)
+	check("note " .. line, note or false, want)
+end
+
 local buf = vim.api.nvim_create_buf(false, true)
 vim.api.nvim_buf_set_lines(buf, 0, -1, false, {
 	"f:",
