@@ -142,22 +142,48 @@ local function measurements(insn, line, cb)
 	end)
 end
 
-local function definition(buf, win, cb)
+local function definition(buf, win, insn, cb)
 	if #vim.lsp.get_clients({ bufnr = buf, method = "textDocument/hover" }) == 0 then
 		return cb({})
 	end
-	vim.lsp.buf_request_all(buf, "textDocument/hover", function(client)
-		return vim.lsp.util.make_position_params(win, client.offset_encoding)
-	end, function(results)
-		local lines = {}
-		for _, response in pairs(results) do
-			local contents = response.result and response.result.contents
-			if contents then
-				vim.list_extend(lines, vim.lsp.util.convert_input_to_markdown_lines(contents))
+	local at = vim.api.nvim_win_get_cursor(win)
+	local line = vim.api.nvim_buf_get_lines(buf, at[1] - 1, at[1], false)[1]:lower() .. " "
+	local column = insn and line:find("%f[%w_.$@]" .. vim.pesc(insn.mnemonic) .. "%s")
+	local places = {
+		function(client)
+			return vim.lsp.util.make_position_params(win, client.offset_encoding)
+		end,
+		column and {
+			textDocument = vim.lsp.util.make_text_document_params(buf),
+			position = { line = at[1] - 1, character = column },
+		} or nil,
+	}
+	local left, blocks = #places, {}
+	for i, params in ipairs(places) do
+		vim.lsp.buf_request_all(buf, "textDocument/hover", params, function(results)
+			local texts = {}
+			for _, response in pairs(results) do
+				local contents = response.result and response.result.contents
+				local text = contents and table.concat(vim.lsp.util.convert_input_to_markdown_lines(contents), "\n")
+				if text and text:find("%S") then
+					texts[#texts + 1] = text
+				end
 			end
-		end
-		cb(lines)
-	end)
+			blocks[i] = texts
+			left = left - 1
+			if left == 0 then
+				local lines, seen = {}, {}
+				for _, text in ipairs(vim.iter(blocks):flatten():totable()) do
+					if not seen[text] then
+						seen[text] = true
+						vim.list_extend(lines, #lines > 0 and { "---" } or {})
+						vim.list_extend(lines, vim.split(text, "\n"))
+					end
+				end
+				cb(lines)
+			end
+		end)
+	end
 end
 
 local function warm()
@@ -193,7 +219,7 @@ function M.hover()
 		end
 	end
 	measurements(insn, line, collect(1))
-	definition(buf, win, collect(2))
+	definition(buf, win, insn, collect(2))
 end
 
 function M.source()

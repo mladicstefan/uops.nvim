@@ -41,8 +41,10 @@ output with demangled symbol names.
 - Jumps from a call or branch to the label it names, including demangled names that a language
   server cannot follow.
 - Keeps the normal hover: the `textDocument/hover` answer of any attached language server, for
-  example [asm-lsp](https://github.com/bergercookie/asm-lsp), is shown below the timings. Lines
-  that are not instructions get the plain language-server hover.
+  example [asm-lsp](https://github.com/bergercookie/asm-lsp), is shown below the timings. The
+  instruction's definition is requested at the mnemonic, so it appears wherever the cursor is on
+  the line; on a register you get the register's description as well. Lines that are not
+  instructions get the plain language-server hover.
 
 ## Requirements
 
