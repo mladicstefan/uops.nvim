@@ -4,6 +4,7 @@ local asm = require("uops.asm")
 local cpu = require("uops.cpu")
 local data = require("uops.data")
 local forms = require("uops.forms")
+local source = require("uops.source")
 
 local lines = {
 	["\tmovq\t%rdi, %rax"] = "MOV_89 (R64, R64)",
@@ -133,6 +134,27 @@ for line, want in pairs(lines) do
 		return true
 	end)
 	check(line, hit and hit.form or false, want)
+end
+
+local buf = vim.api.nvim_create_buf(false, true)
+vim.api.nvim_buf_set_lines(buf, 0, -1, false, {
+	"f:",
+	'\t.file\t1 "/src/app" "main.rs"',
+	"\t.loc\t1 10 5",
+	"\t.cfi_startproc",
+	"\tpushq\t%rbp",
+	'\t.file\t2 "/abs/lib.rs"',
+	"\t.loc\t2 7 3 prologue_end",
+	"\tmovq\t%rdi, %rax",
+	"\t.loc\t1 0 0",
+	"\tretq",
+	"\t.cfi_endproc",
+	"g:",
+	"\tretq",
+})
+for row, want in pairs({ [5] = "/src/app/main.rs:10:5", [8] = "/abs/lib.rs:7:3", [10] = false, [13] = false }) do
+	local at = source.locate(buf, row)
+	check("source row " .. row, at and ("%s:%d:%d"):format(at.path, at.lnum, at.col) or false, want)
 end
 
 print(("%d/%d passed"):format(total - failed, total))

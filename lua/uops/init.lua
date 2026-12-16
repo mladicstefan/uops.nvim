@@ -2,11 +2,20 @@ local asm = require("uops.asm")
 local cpu = require("uops.cpu")
 local data = require("uops.data")
 local forms = require("uops.forms")
+local source = require("uops.source")
 
 local M = {}
 
-local config = { keymap = "K", filetypes = { "asm", "nasm" } }
-local host
+local ns = vim.api.nvim_create_namespace("uops")
+local config = {
+	keymap = "K",
+	source_keymap = false,
+	inline = false,
+	inline_column = 48,
+	filetypes = { "asm", "nasm" },
+}
+local host, ready
+local brief = {}
 
 function M.host()
 	if not host then
@@ -17,15 +26,19 @@ function M.host()
 end
 
 local function sources(cb)
+	if ready then
+		return cb(ready)
+	end
 	local archs = M.host().archs
-	local left, tables, index, failure = #archs + 1, {}, nil, nil
+	local left, loaded, failure = #archs + 1, { tables = {} }, nil
 	local function collect(store)
 		return function(value, err)
 			store(value)
 			failure = failure or (not value and err)
 			left = left - 1
 			if left == 0 then
-				cb(index, tables, failure)
+				ready = not failure and loaded or nil
+				cb(ready, failure)
 			end
 		end
 	end
@@ -33,7 +46,7 @@ local function sources(cb)
 		"instructions.csv",
 		forms.index,
 		collect(function(value)
-			index = value
+			loaded.index = value
 		end)
 	)
 	for i, arch in ipairs(archs) do
@@ -41,18 +54,27 @@ local function sources(cb)
 			arch .. "-Measurements.csv",
 			data.lines,
 			collect(function(value)
-				tables[i] = value
+				loaded.tables[i] = value
 			end)
 		)
 	end
 end
 
-local function render(insn, hit, tables)
+local function match(insn)
+	return forms.match(ready.index, insn, function(row)
+		return ready.tables[1][row] ~= "|||||"
+	end)
+end
+
+local function cells(i, hit)
+	local c = vim.split(((ready.tables[i][hit.row] or "|||||"):gsub("&le;", "≤")), "|", { plain = true })
+	return c[1], c[3] ~= "" and c[3] or c[2], c[4] ~= "" and c[4] .. "/" .. c[5] or c[5], c[6]
+end
+
+local function render(insn, hit)
 	local rows = { { "uarch", "latency", "throughput", "uops", "ports" } }
 	for i, arch in ipairs(host.archs) do
-		local c = vim.split(((tables[i][hit.row] or "|||||"):gsub("&le;", "≤")), "|", { plain = true })
-		local uops = c[4] ~= "" and c[4] .. "/" .. c[5] or c[5]
-		rows[#rows + 1] = { arch, c[1], c[3] ~= "" and c[3] or c[2], uops, c[6] }
+		rows[#rows + 1] = { arch, cells(i, hit) }
 	end
 	local width = {}
 	for _, row in ipairs(rows) do
@@ -79,22 +101,42 @@ local function render(insn, hit, tables)
 	return lines
 end
 
-local function measurements(line, cb)
-	local insn = asm.parse(line)
+local function summary(line)
+	local text = brief[line]
+	if text == nil then
+		local insn = asm.parse(line)
+		local hit = insn and match(insn)
+		local parts = {}
+		for i, arch in ipairs(hit and host.archs or {}) do
+			local latency, throughput = cells(i, hit)
+			if latency ~= "" or throughput ~= "" then
+				local core = #host.archs > 1 and arch:match("%-(%a)$")
+				parts[#parts + 1] = (core and core .. " " or "")
+					.. (latency ~= "" and latency or "-")
+					.. "/"
+					.. (throughput ~= "" and throughput or "-")
+			end
+		end
+		local pad = (" "):rep(math.max(2, config.inline_column - vim.fn.strdisplaywidth(line)))
+		text = #parts > 0 and pad .. table.concat(parts, "  ") or false
+		brief[line] = text
+	end
+	return text
+end
+
+local function measurements(insn, line, cb)
 	if not insn then
 		return cb({})
 	end
 	if not M.host().archs then
 		return cb({ ("uops: unsupported CPU (%s), set `uarch` in setup()"):format(host.id or "not x86 Linux") })
 	end
-	sources(function(index, tables, failure)
+	sources(function(_, failure)
 		if failure then
 			return cb({ "uops.info unavailable: " .. vim.trim(failure) })
 		end
-		local hit = forms.match(index, insn, function(row)
-			return tables[1][row] ~= "|||||"
-		end)
-		cb(hit and render(insn, hit, tables) or { ("uops.info: no form matches `%s`"):format(vim.trim(line)) })
+		local hit = match(insn)
+		cb(hit and render(insn, hit) or { ("uops.info: no form matches `%s`"):format(vim.trim(line)) })
 	end)
 end
 
@@ -116,8 +158,19 @@ local function definition(buf, win, cb)
 	end)
 end
 
+local function warm()
+	if M.host().archs then
+		sources(function()
+			vim.cmd.redraw({ bang = true })
+		end)
+	end
+end
+
 function M.hover()
 	local buf, win = vim.api.nvim_get_current_buf(), vim.api.nvim_get_current_win()
+	local line = vim.api.nvim_get_current_line()
+	local insn = asm.parse(line)
+	local out = insn and source.describe(buf, vim.api.nvim_win_get_cursor(win)[1]) or {}
 	local left, parts = 2, {}
 	local function collect(i)
 		return function(lines)
@@ -126,7 +179,7 @@ function M.hover()
 			if left > 0 or vim.api.nvim_get_current_buf() ~= buf then
 				return
 			end
-			local out = vim.list_extend({}, parts[1])
+			vim.list_extend(out, parts[1])
 			if #out > 0 and #parts[2] > 0 then
 				out[#out + 1] = "---"
 			end
@@ -137,49 +190,87 @@ function M.hover()
 			vim.lsp.util.open_floating_preview(out, "markdown", { focus_id = "uops", max_width = 100 })
 		end
 	end
-	measurements(vim.api.nvim_get_current_line(), collect(1))
+	measurements(insn, line, collect(1))
 	definition(buf, win, collect(2))
+end
+
+function M.source()
+	source.jump(vim.api.nvim_get_current_buf(), vim.api.nvim_win_get_cursor(0)[1])
+end
+
+function M.inline(enable)
+	if enable == nil then
+		enable = not vim.b.uops_inline
+	end
+	vim.b.uops_inline = enable
+	if enable and not M.host().archs then
+		return vim.notify("uops: unsupported CPU, set `uarch` in setup()", vim.log.levels.WARN)
+	end
+	warm()
 end
 
 function M.refresh()
 	data.clear()
-	host = nil
+	host, ready, brief = nil, nil, {}
+	warm()
+end
+
+local function map(buf, key, action, desc)
+	if key then
+		vim.keymap.set("n", key, action, { buffer = buf, desc = desc })
+	end
 end
 
 local function attach(buf)
 	if not vim.api.nvim_buf_is_valid(buf) or not vim.tbl_contains(config.filetypes, vim.bo[buf].filetype) then
 		return
 	end
-	if config.keymap then
-		vim.keymap.set("n", config.keymap, M.hover, { buffer = buf, desc = "Instruction info (uops.info)" })
+	map(buf, config.keymap, M.hover, "Instruction info (uops.info)")
+	map(buf, config.source_keymap, M.source, "Jump to source line (uops)")
+	if vim.b[buf].uops_inline == nil then
+		vim.b[buf].uops_inline = config.inline
 	end
-	if M.host().archs then
-		sources(function() end)
-	end
+	warm()
 end
 
 function M.setup(opts)
 	config = vim.tbl_extend("force", config, opts or {})
-	host = nil
-	local group = vim.api.nvim_create_augroup("uops", {})
+	host, ready, brief = nil, nil, {}
+	vim.api.nvim_set_hl(0, "UopsInline", { default = true, link = "Comment" })
+	vim.api.nvim_set_decoration_provider(ns, {
+		on_win = function(_, _, buf)
+			return ready ~= nil and vim.b[buf].uops_inline == true
+		end,
+		on_line = function(_, _, buf, row)
+			local text = summary(vim.api.nvim_buf_get_lines(buf, row, row + 1, false)[1] or "")
+			if text then
+				vim.api.nvim_buf_set_extmark(buf, ns, row, 0, {
+					ephemeral = true,
+					virt_text = { { text, "UopsInline" } },
+					virt_text_pos = "eol",
+				})
+			end
+		end,
+	})
 	vim.api.nvim_create_autocmd({ "FileType", "LspAttach" }, {
-		group = group,
+		group = vim.api.nvim_create_augroup("uops", {}),
 		callback = function(ev)
 			vim.schedule(function()
 				attach(ev.buf)
 			end)
 		end,
 	})
+	local commands = { hover = M.hover, source = M.source, inline = M.inline, refresh = M.refresh }
 	vim.api.nvim_create_user_command("Uops", function(cmd)
-		if cmd.args == "refresh" then
-			M.refresh()
-		else
-			M.hover()
+		local run = commands[cmd.args ~= "" and cmd.args or "hover"]
+		if not run then
+			return vim.notify("uops: unknown subcommand " .. cmd.args, vim.log.levels.ERROR)
 		end
+		run()
 	end, {
 		nargs = "?",
 		complete = function()
-			return { "refresh" }
+			return vim.tbl_keys(commands)
 		end,
 	})
 	vim.iter(vim.api.nvim_list_bufs()):each(attach)

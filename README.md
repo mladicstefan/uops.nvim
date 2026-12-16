@@ -34,6 +34,10 @@ output with demangled symbol names.
   and the operand types. Both AT&T and Intel syntax work.
 - Fetches data on demand: the instruction list and the table for your microarchitecture only,
   about 1 MB in total, kept in `stdpath("cache")/uops`. The 140 MB XML dump is never downloaded.
+- Shows the timings inline as virtual text on every instruction line, on request, so a whole
+  function can be scanned for its expensive lines.
+- Maps an instruction back to the source line it was compiled from, when the assembly carries
+  debug info, and jumps there.
 - Keeps the normal hover: the `textDocument/hover` answer of any attached language server, for
   example [asm-lsp](https://github.com/bergercookie/asm-lsp), is shown below the timings. Lines
   that are not instructions get the plain language-server hover.
@@ -64,6 +68,9 @@ These are the defaults.
 ```lua
 require("uops").setup({
 	keymap = "K",
+	source_keymap = false,
+	inline = false,
+	inline_column = 48,
 	filetypes = { "asm", "nasm" },
 	uarch = nil,
 })
@@ -72,7 +79,10 @@ require("uops").setup({
 | Option | Meaning |
 |--------|---------|
 | `keymap` | Normal-mode key mapped to `require("uops").hover()` in assembly buffers, replacing `vim.lsp.buf.hover()` there. `false` maps nothing. |
-| `filetypes` | Filetypes that get the mapping. |
+| `source_keymap` | Normal-mode key mapped to `require("uops").source()`, the jump to the source line. Off by default. |
+| `inline` | Show inline timings in every assembly buffer from the start. |
+| `inline_column` | Window column the inline timings are aligned to. Longer lines push them right. |
+| `filetypes` | Filetypes that get the mappings. |
 | `uarch` | A uops.info microarchitecture such as `"ZEN4"`, or a list such as `{ "ADL-P", "ADL-E" }`. Overrides detection. |
 
 Microarchitecture names are the ones uops.info uses: `CON WOL NHM WSM SNB IVB HSW BDW SKL SKX KBL
@@ -84,10 +94,47 @@ ZEN4 ZEN5`.
 | Command | Action |
 |---------|--------|
 | `:Uops` | Show the hover for the current line. |
+| `:Uops inline` | Toggle inline timings in the current buffer. |
+| `:Uops source` | Jump to the source line the current instruction was compiled from. |
 | `:Uops refresh` | Delete the cache so the next lookup fetches fresh data. |
 | `:checkhealth uops` | Show the detected CPU, the chosen microarchitectures and the cache. |
 
-`require("uops").hover()` is the function to map yourself if you set `keymap = false`.
+`require("uops").hover()`, `require("uops").source()` and `require("uops").inline()` are the
+functions behind them, for your own mappings.
+
+## Inline timings
+
+`:Uops inline` writes latency/throughput after each instruction, in cycles:
+
+```
+	imulq	%rsi, %rcx                          P 3/1.00  E 5/0.50
+	leaq	(%rcx,%rcx,2), %r13                 P 2/0.33  E 1/1.00
+	jbe	.LBB11_21                           P -/0.50  E -/0.50
+```
+
+`P` and `E` are the performance and efficiency cores of a hybrid CPU; other CPUs show one pair.
+Only the lines on screen are resolved. The text uses the `UopsInline` highlight group, linked to
+`Comment`.
+
+## Source lines
+
+Compile with debug info and the assembly carries `.loc` directives. The hover then starts with
+the source location and the source line, and `:Uops source` jumps to it.
+
+```sh
+rustc -O -g --emit asm main.rs
+RUSTFLAGS="--emit asm -C debuginfo=1" cargo build --release
+gcc -O2 -g -S main.c
+```
+
+```
+`src/main.rs:20`
+while n != 1 {
+`cmpq` → `CMP (R64, I8)` BASE
+...
+```
+
+Instructions the compiler generated without a source line (line 0 in the debug info) show none.
 
 ## With asm-lsp
 
