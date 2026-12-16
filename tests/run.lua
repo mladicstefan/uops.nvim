@@ -4,6 +4,7 @@ local asm = require("uops.asm")
 local cpu = require("uops.cpu")
 local data = require("uops.data")
 local forms = require("uops.forms")
+local labels = require("uops.labels")
 local source = require("uops.source")
 
 local lines = {
@@ -155,6 +156,26 @@ vim.api.nvim_buf_set_lines(buf, 0, -1, false, {
 for row, want in pairs({ [5] = "/src/app/main.rs:10:5", [8] = "/abs/lib.rs:7:3", [10] = false, [13] = false }) do
 	local at = source.locate(buf, row)
 	check("source row " .. row, at and ("%s:%d:%d"):format(at.path, at.lnum, at.col) or false, want)
+end
+
+local code = vim.api.nvim_create_buf(false, true)
+vim.api.nvim_buf_set_lines(code, 0, -1, false, {
+	"main::hash_fast:",
+	"\tretq",
+	"<str as core::fmt::Display>::fmt:",
+	"\tjmp\t.LBB0_10",
+	".LBB0_1:",
+	"\tcallq\tmain::hash_fast",
+	".LBB0_10:                               # %bb.10",
+	"\tcallq\t*<str as core::fmt::Display>::fmt@GOTPCREL(%rip)",
+	"\tleaq\tmain::hash_fast(%rip), %rax",
+	"\tcallq\tmain::hash_fast_extra",
+	"\tmovq\t%rax, %rcx",
+	"_ZN4main4main17h0a1b2c3d4e5f6a7bE:",
+	"\tjmp\t_ZN4main4main17h0a1b2c3d4e5f6a7bE",
+})
+for row, want in pairs({ [4] = 7, [6] = 1, [8] = 3, [9] = 1, [10] = false, [11] = false, [13] = 12, [1] = false }) do
+	check("label row " .. row, labels.target(code, row, 1) or false, want)
 end
 
 print(("%d/%d passed"):format(total - failed, total))

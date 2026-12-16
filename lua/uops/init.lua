@@ -2,6 +2,7 @@ local asm = require("uops.asm")
 local cpu = require("uops.cpu")
 local data = require("uops.data")
 local forms = require("uops.forms")
+local labels = require("uops.labels")
 local source = require("uops.source")
 
 local M = {}
@@ -10,6 +11,7 @@ local ns = vim.api.nvim_create_namespace("uops")
 local config = {
 	keymap = "K",
 	source_keymap = false,
+	definition_keymap = false,
 	inline = false,
 	inline_column = 48,
 	filetypes = { "asm", "nasm" },
@@ -198,6 +200,16 @@ function M.source()
 	source.jump(vim.api.nvim_get_current_buf(), vim.api.nvim_win_get_cursor(0)[1])
 end
 
+function M.definition()
+	local buf, at = vim.api.nvim_get_current_buf(), vim.api.nvim_win_get_cursor(0)
+	if labels.jump(buf, at[1], at[2] + 1) then
+		return
+	elseif #vim.lsp.get_clients({ bufnr = buf, method = "textDocument/definition" }) > 0 then
+		return vim.lsp.buf.definition()
+	end
+	vim.notify("uops: no label on this line is defined in this file", vim.log.levels.WARN)
+end
+
 function M.inline(enable)
 	if enable == nil then
 		enable = not vim.b.uops_inline
@@ -227,6 +239,7 @@ local function attach(buf)
 	end
 	map(buf, config.keymap, M.hover, "Instruction info (uops.info)")
 	map(buf, config.source_keymap, M.source, "Jump to source line (uops)")
+	map(buf, config.definition_keymap, M.definition, "Jump to label (uops)")
 	if vim.b[buf].uops_inline == nil then
 		vim.b[buf].uops_inline = config.inline
 	end
@@ -260,7 +273,13 @@ function M.setup(opts)
 			end)
 		end,
 	})
-	local commands = { hover = M.hover, source = M.source, inline = M.inline, refresh = M.refresh }
+	local commands = {
+		hover = M.hover,
+		source = M.source,
+		definition = M.definition,
+		inline = M.inline,
+		refresh = M.refresh,
+	}
 	vim.api.nvim_create_user_command("Uops", function(cmd)
 		local run = commands[cmd.args ~= "" and cmd.args or "hover"]
 		if not run then

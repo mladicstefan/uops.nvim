@@ -38,6 +38,8 @@ output with demangled symbol names.
   function can be scanned for its expensive lines.
 - Maps an instruction back to the source line it was compiled from, when the assembly carries
   debug info, and jumps there.
+- Jumps from a call or branch to the label it names, including demangled names that a language
+  server cannot follow.
 - Keeps the normal hover: the `textDocument/hover` answer of any attached language server, for
   example [asm-lsp](https://github.com/bergercookie/asm-lsp), is shown below the timings. Lines
   that are not instructions get the plain language-server hover.
@@ -69,6 +71,7 @@ These are the defaults.
 require("uops").setup({
 	keymap = "K",
 	source_keymap = false,
+	definition_keymap = false,
 	inline = false,
 	inline_column = 48,
 	filetypes = { "asm", "nasm" },
@@ -80,6 +83,7 @@ require("uops").setup({
 |--------|---------|
 | `keymap` | Normal-mode key mapped to `require("uops").hover()` in assembly buffers, replacing `vim.lsp.buf.hover()` there. `false` maps nothing. |
 | `source_keymap` | Normal-mode key mapped to `require("uops").source()`, the jump to the source line. Off by default. |
+| `definition_keymap` | Normal-mode key mapped to `require("uops").definition()`, the jump to a label. Off by default; `"gd"` replaces `vim.lsp.buf.definition()` in assembly buffers and still falls back to it. |
 | `inline` | Show inline timings in every assembly buffer from the start. |
 | `inline_column` | Window column the inline timings are aligned to. Longer lines push them right. |
 | `filetypes` | Filetypes that get the mappings. |
@@ -96,11 +100,20 @@ ZEN4 ZEN5`.
 | `:Uops` | Show the hover for the current line. |
 | `:Uops inline` | Toggle inline timings in the current buffer. |
 | `:Uops source` | Jump to the source line the current instruction was compiled from. |
+| `:Uops definition` | Jump to the label named on the current line. |
 | `:Uops refresh` | Delete the cache so the next lookup fetches fresh data. |
 | `:checkhealth uops` | Show the detected CPU, the chosen microarchitectures and the cache. |
 
-`require("uops").hover()`, `require("uops").source()` and `require("uops").inline()` are the
-functions behind them, for your own mappings.
+`require("uops").hover()`, `require("uops").source()`, `require("uops").definition()` and
+`require("uops").inline()` are the functions behind them, for your own mappings.
+
+## Labels
+
+`:Uops definition` goes to the definition of the label named on the current line: the start of
+the function for a `call`, the block for a jump, the data for a `lea`. The cursor can be anywhere
+on the line; with several labels on one line the one under the cursor wins. It works on mangled,
+demangled and local (`.LBB0_3`) names. A name that is not defined in the file, such as a function
+in another crate, is handed to the language server's `textDocument/definition`.
 
 ## Inline timings
 

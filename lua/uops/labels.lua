@@ -1,0 +1,47 @@
+local M = {}
+
+local cache = {}
+
+local function labels(buf)
+	local tick = vim.api.nvim_buf_get_changedtick(buf)
+	local entry = cache[buf]
+	if not entry or entry.tick ~= tick then
+		entry = { tick = tick, rows = {} }
+		for row, line in ipairs(vim.api.nvim_buf_get_lines(buf, 0, -1, false)) do
+			local name = line:gsub("%s+[#;].*$", ""):match("^(%S.-):%s*$") or line:match("^([%w_.$@]+):")
+			if name and not entry.rows[name] then
+				entry.rows[name] = row
+			end
+		end
+		cache[buf] = entry
+	end
+	return entry.rows
+end
+
+function M.target(buf, row, col)
+	local line = vim.api.nvim_buf_get_lines(buf, row - 1, row, false)[1]
+	local best, span, under = nil, 0, false
+	for name, at in pairs(labels(buf)) do
+		local from, to = line:find(name, 1, true)
+		while from and at ~= row do
+			local bounded = not (line:sub(from - 1, from - 1) .. line:sub(to + 1, to + 1)):find("[%w_.$:]")
+			local hit = col >= from and col <= to
+			if bounded and ((hit and not under) or (hit == under and to - from >= span)) then
+				best, span, under = at, to - from + 1, hit
+			end
+			from, to = line:find(name, to + 1, true)
+		end
+	end
+	return best
+end
+
+function M.jump(buf, row, col)
+	local target = M.target(buf, row, col)
+	if target then
+		vim.cmd("normal! m'")
+		vim.api.nvim_win_set_cursor(0, { target, 0 })
+	end
+	return target ~= nil
+end
+
+return M
