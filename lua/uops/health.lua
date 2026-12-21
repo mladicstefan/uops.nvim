@@ -34,6 +34,15 @@ function M.check()
 	local cached = #vim.fn.glob(dir .. "/*.csv", false, true)
 	health.info(("%d cached file(s) in %s%s"):format(cached, dir, cached == 0 and ", fetched on first use" or ""))
 
+	health.start("uops: assembly from source")
+	for tool, builds in pairs({ cargo = "Rust crates", rustc = "Rust files outside a crate", cc = "C files" }) do
+		if vim.fn.executable(tool) == 1 then
+			health.ok(tool .. " found")
+		else
+			health.warn(("%s not found: `:Uops asm` cannot build %s"):format(tool, builds))
+		end
+	end
+
 	health.start("uops: definitions")
 	if vim.fn.executable("asm-lsp") == 0 then
 		return health.warn(

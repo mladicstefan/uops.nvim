@@ -2,6 +2,7 @@ vim.opt.rtp:prepend(vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:
 
 local arm = require("uops.arm")
 local asm = require("uops.asm")
+local build = require("uops.build")
 local cpu = require("uops.cpu")
 local data = require("uops.data")
 local forms = require("uops.forms")
@@ -109,13 +110,18 @@ local cpus = {
 	[{ "ARM", 8, 1, 0 }] = "",
 }
 
-local failed, total = 0, 0
+local failed, total, skipped = 0, 0, 0
 local function check(label, got, want)
 	total = total + 1
 	if got ~= want then
 		failed = failed + 1
 		print(("FAIL %s\n  want %s\n  got  %s"):format(vim.inspect(label), want, got))
 	end
+end
+
+local function skip(label)
+	skipped = skipped + 1
+	print("SKIP " .. label)
 end
 
 for id, want in pairs(cpus) do
@@ -440,5 +446,140 @@ check("arm after an edit to x86", arm.detect(arm_file), false)
 vim.api.nvim_buf_set_lines(arm_file, 0, -1, false, { "\tadd\tx0, x1, x0", "\tret" })
 check("arm after an edit back", arm.detect(arm_file), true)
 
-print(("%d/%d passed"):format(total - failed, total))
+
+local tmp = vim.fn.tempname()
+local function write(name, text)
+	local path = vim.fs.joinpath(tmp, name)
+	vim.fn.mkdir(vim.fs.dirname(path), "p")
+	vim.fn.writefile(vim.split(text, "\n"), path)
+	return path
+end
+local program = 'fn main() {\n    let n = std::env::args().count();\n\n    println!("{}", n * 3);\n}'
+local crate = write("crate/src/main.rs", program)
+write("crate/Cargo.toml", '[package]\nname = "uops-test"\nversion = "0.1.0"\nedition = "2021"')
+local loose = write("loose.rs", program)
+local c = write(
+	"sum.c",
+	"int sum(int *a, int n) {\n\tint s = 0;\n\tfor (int i = 0; i < n; i++)\n\t\ts += a[i];\n\treturn s;\n}"
+)
+build.dir = vim.fs.joinpath(tmp, "out")
+vim.fn.mkdir(build.dir, "p")
+
+local cargo_flags = "-- --emit asm=o.s -C debuginfo=line-tables-only -C codegen-units=1"
+for _, case in ipairs({
+	{ crate, "", "cargo rustc --release " .. cargo_flags, vim.fs.joinpath(tmp, "crate") },
+	{ crate, "--bin a", "cargo rustc --release --bin a " .. cargo_flags, vim.fs.joinpath(tmp, "crate") },
+	{
+		crate,
+		"--lib -- -C target-cpu=native",
+		"cargo rustc --release --lib " .. cargo_flags .. " -C target-cpu=native",
+		vim.fs.joinpath(tmp, "crate"),
+	},
+	{ loose, "--test", "rustc -O -C debuginfo=line-tables-only --emit asm -o o.s --test " .. loose },
+	{ c, "-m32 -DN=1", "cc -O2 -g1 -S -o o.s -m32 -DN=1 " .. c },
+	{ "/a/b.cpp", "", false },
+	{ "", "", false },
+}) do
+	local cmd, cwd = build.command(case[1], vim.split(case[2], " ", { trimempty = true }), "o.s")
+	check("command " .. case[1] .. " " .. case[2], cmd and table.concat(cmd, " ") or false, case[3])
+	check("cwd " .. case[1] .. " " .. case[2], cwd, case[4])
+end
+
+local stripped = table.concat({
+	'\t.section\t.text.f,"ax",@progbits',
+	'\t.file\t1 "/src/app" "main.rs"',
+	"\t.loc\t1 10 5",
+	"\tretq",
+	'\t.section\t".rodata.cst8","aM",@progbits,8',
+	"\t.quad\t1",
+	"\t.text",
+	"\tnop",
+	'\t.section\t".note.GNU-stack","",@progbits',
+	"",
+}, "\n")
+local full = stripped
+	:gsub("\t%.text\n", '\t.section\t.debug_abbrev,"",@progbits\n\t.byte\t1\n%0')
+	:gsub("\t%.section\t%.text", '\t.section\t.debug_gdb_scripts,"aMS",@progbits,1\n\t.asciz\t"x"\n%0')
+	:gsub('\t%.section\t"%.note', '\t.section\t.debug_str,"MS",@progbits,1\n.Linfo_string0:\n\t.asciz\t"y"\n%0')
+check("strip", build.strip(full), stripped)
+check("strip twice", build.strip(stripped), stripped)
+
+local mapped = vim.api.nvim_create_buf(false, true)
+vim.api.nvim_buf_set_lines(mapped, 0, -1, false, {
+	'\t.file\t1 "/src/app" "src/main.rs"',
+	'\t.file\t2 "/src/app/src/main.rs"',
+	'\t.file\t3 "/src/other" "src/main.rs"',
+	'\t.file\t4 "in.rs"',
+	"\t.loc\t3 20 1",
+	"\tnop",
+	"\t.loc\t1 30 1",
+	"\tnop",
+	"\t.loc\t2 20 1",
+	".Ltmp0:",
+	"\t.cfi_def_cfa_offset 16",
+	"\tretq",
+	"\t.loc\t1 25 1",
+	"\tnop",
+	"\t.loc\t4 5 1",
+	"\tnop",
+})
+for _, case in ipairs({
+	{ "/src/app/src/main.rs", 20, 12 },
+	{ "/src/app/src/main.rs", 21, 14 },
+	{ "/src/app/src/main.rs", 30, 8 },
+	{ "/src/app/src/main.rs", 31, false },
+	{ "/src/app/src/lib.rs", 20, false },
+	{ "/src/in.rs", 5, 16 },
+	{ "/src/main.rs", 5, false },
+}) do
+	check(("find %s:%d"):format(case[1], case[2]), source.find(mapped, case[1], case[2]) or false, case[3])
+end
+
+for tool, case in pairs({ cargo = { crate, 4 }, rustc = { loose, 4 }, cc = { c, 4 } }) do
+	if vim.fn.executable(tool) == 0 then
+		skip(tool .. " smoke test")
+	else
+		local out = vim.fs.joinpath(tmp, tool .. ".s")
+		local cmd, cwd = build.command(case[1], {}, out)
+		local result = vim.system(cmd, { cwd = cwd, text = true }):wait()
+		check(tool .. " writes the output", vim.uv.fs_stat(out) ~= nil or result.stderr, true)
+		vim.cmd.edit(out)
+		local row = source.find(vim.api.nvim_get_current_buf(), case[1], case[2])
+		check(tool .. " line has an instruction", row and asm.parse(vim.fn.getline(row)) ~= nil or false, true)
+		local at = row and source.locate(vim.api.nvim_get_current_buf(), row)
+		check(tool .. " instruction maps back", at and ("%s:%d"):format(at.path, at.lnum), case[1] .. ":" .. case[2])
+	end
+end
+
+vim.cmd.enew()
+for _, want in ipairs({ true, false, true }) do
+	vim.cmd("Uops inline")
+	check("inline toggles", vim.b.uops_inline, want)
+end
+check("complete subcommand", table.concat(vim.fn.getcompletion("Uops as", "cmdline"), " "), "asm")
+check("complete file", vim.fn.getcompletion("Uops asm " .. tmp .. "/lo", "cmdline")[1], loose)
+
+if vim.fn.executable("cargo") == 0 then
+	skip("asm after its output was deleted")
+else
+	local function assemble()
+		vim.cmd.edit(crate)
+		vim.api.nvim_win_set_cursor(0, { 4, 0 })
+		vim.cmd("Uops asm")
+		vim.wait(20000, function()
+			return vim.api.nvim_buf_get_name(0):find("%.s$") ~= nil
+		end)
+		return vim.api.nvim_buf_get_name(0)
+	end
+	local first = assemble()
+	check("asm opens the output", first, build.output(crate, {}))
+	check("asm strips debug sections", vim.fn.search([[\.section\s\+"\?\.debug_]], "nw"), 0)
+	vim.fs.rm(first)
+	local second = assemble()
+	check("asm builds a deleted output again", second ~= first and second:find("%.s$") ~= nil, true)
+	check("asm keeps using the new output", assemble(), second)
+end
+vim.fs.rm(tmp, { recursive = true })
+
+print(("%d/%d passed, %d skipped"):format(total - failed, total, skipped))
 os.exit(failed == 0 and 0 or 1)

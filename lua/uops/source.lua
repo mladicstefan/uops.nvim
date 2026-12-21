@@ -1,3 +1,5 @@
+local asm = require("uops.asm")
+
 local M = {}
 
 local cache = {}
@@ -29,6 +31,27 @@ function M.locate(buf, row)
 			return path and lnum ~= "0" and { path = path, lnum = tonumber(lnum), col = tonumber(col) or 0 } or nil
 		elseif line:find("^%s*%.cfi_endproc") then
 			return
+		end
+	end
+end
+
+function M.find(buf, path, lnum)
+	local ids = {}
+	for id, name in pairs(files(buf)) do
+		ids[id] = name == path or (name:sub(1, 1) ~= "/" and vim.endswith(path, "/" .. name))
+	end
+	local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+	local nearest, from
+	for row, line in ipairs(lines) do
+		local id, at = line:match("^%s*%.loc%s+(%d+)%s+(%d+)")
+		at = id and ids[tonumber(id)] and tonumber(at)
+		if at and at >= lnum and (not nearest or at < nearest) then
+			nearest, from = at, row
+		end
+	end
+	for row = from or #lines + 1, #lines do
+		if asm.parse(lines[row]) then
+			return row
 		end
 	end
 end
