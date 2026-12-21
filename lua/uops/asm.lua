@@ -48,6 +48,7 @@ end
 for _, s in ipairs({ "es", "cs", "ss", "ds", "fs", "gs" }) do
 	reg[s] = "SEG"
 end
+M.registers = reg
 
 local function register(name)
 	local class = reg[name]

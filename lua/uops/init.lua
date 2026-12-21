@@ -1,3 +1,4 @@
+local arm = require("uops.arm")
 local asm = require("uops.asm")
 local cpu = require("uops.cpu")
 local data = require("uops.data")
@@ -128,9 +129,12 @@ local function summary(line)
 	return text
 end
 
-local function measurements(insn, line, cb)
+local function measurements(buf, insn, line, cb)
 	if not insn then
 		return cb({})
+	end
+	if arm.detect(buf) then
+		return cb({ "uops.info has no ARM measurements" })
 	end
 	if not M.host().archs then
 		return cb({ ("uops: unsupported CPU (%s), set `uarch` in setup()"):format(host.id or "not x86 Linux") })
@@ -223,7 +227,7 @@ function M.hover()
 			first = false
 		end
 	end
-	measurements(insn, line, collect(2))
+	measurements(buf, insn, line, collect(2))
 	definition(buf, win, insn, collect(3))
 end
 
@@ -241,11 +245,19 @@ function M.definition()
 	vim.notify("uops: no label on this line is defined in this file", vim.log.levels.WARN)
 end
 
+-- Whether inline timings are drawn in the buffer once the tables are loaded.
+function M.timed(buf)
+	return vim.b[buf].uops_inline == true and not arm.detect(buf)
+end
+
 function M.inline(enable)
 	if enable == nil then
 		enable = not vim.b.uops_inline
 	end
 	vim.b.uops_inline = enable
+	if enable and arm.detect(0) then
+		return vim.notify("uops: uops.info has no ARM measurements", vim.log.levels.WARN)
+	end
 	if enable and not M.host().archs then
 		return vim.notify("uops: unsupported CPU, set `uarch` in setup()", vim.log.levels.WARN)
 	end
@@ -274,7 +286,9 @@ local function attach(buf)
 	if vim.b[buf].uops_inline == nil then
 		vim.b[buf].uops_inline = config.inline
 	end
-	warm()
+	if not arm.detect(buf) then
+		warm()
+	end
 end
 
 function M.setup(opts)
@@ -283,7 +297,7 @@ function M.setup(opts)
 	vim.api.nvim_set_hl(0, "UopsInline", { default = true, link = "Comment" })
 	vim.api.nvim_set_decoration_provider(ns, {
 		on_win = function(_, _, buf)
-			return ready ~= nil and vim.b[buf].uops_inline == true
+			return ready ~= nil and M.timed(buf)
 		end,
 		on_line = function(_, _, buf, row)
 			local text = summary(vim.api.nvim_buf_get_lines(buf, row, row + 1, false)[1] or "")

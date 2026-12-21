@@ -1,5 +1,6 @@
 vim.opt.rtp:prepend(vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h:h"))
 
+local arm = require("uops.arm")
 local asm = require("uops.asm")
 local cpu = require("uops.cpu")
 local data = require("uops.data")
@@ -196,6 +197,131 @@ vim.api.nvim_buf_set_lines(code, 0, -1, false, {
 for row, want in pairs({ [4] = 7, [6] = 1, [8] = 3, [9] = 1, [10] = false, [11] = false, [13] = 12, [1] = false }) do
 	check("label row " .. row, labels.target(code, row, 1) or false, want)
 end
+
+local function buffer(text)
+	local new = vim.api.nvim_create_buf(false, true)
+	vim.api.nvim_buf_set_lines(new, 0, -1, false, vim.split(text, "\n"))
+	return new
+end
+
+-- Real `rustc -O -g --emit asm --target aarch64-unknown-linux-gnu` output, shortened.
+local aarch64 = buffer([[
+.Lfunc_begin0:
+	.file	1 "/rust/deps/hashbrown-0.16.1" "src/raw/mod.rs"
+	.loc	1 999 0
+	.cfi_startproc
+	sub	sp, sp, #144
+	.cfi_def_cfa_offset 144
+	stp	x29, x30, [sp, #48]
+	add	x29, sp, #48
+	.cfi_def_cfa w29, 96
+	.loc	1 2794 31 prologue_end
+	ldr	x27, [x0, #24]
+	adds	x10, x27, #1
+	b.hs	.LBB0_42
+	ret]])
+local dump = buffer([[
+
+arm.o:	file format elf64-littleaarch64
+
+Disassembly of section .text:
+
+0000000000000000 <main>:
+       0:      	ret]])
+local intel = buffer([[
+	push	rbp
+	mov	rbp, rsp
+	mov	rax, qword ptr [rdi + 8]
+	lea	rcx, [rax + 1]
+	jae	.LBB0_42
+	ret]])
+local symbol = buffer([[
+	call	x0
+	mov	rax, x0
+	call	x0
+	call	x0
+	ret]])
+local conditions = buffer([[
+	cmp	x0, x1
+	cset	w0, cs
+	csel	x0, x1, x2, al
+	ret]])
+for name, case in pairs({
+	["compiler output"] = { aarch64, true },
+	["disassembly header"] = { dump, true },
+	[".arch directive"] = { buffer("\t.arch armv8-a\n\tret"), true },
+	["condition codes"] = { conditions, true },
+	["AT&T"] = { code, false },
+	["AT&T with .loc"] = { buf, false },
+	["Intel"] = { intel, false },
+	["Intel with a symbol x0"] = { symbol, false },
+	["one operand"] = { buffer("\tcall\tx0\n\tret"), false },
+}) do
+	check("arm " .. name, arm.detect(case[1]), case[2])
+end
+
+local branches = buffer([[
+foo:
+.LBB0_3:                                // =>This Inner Loop Header: Depth=1
+.LBB0_4:
+.LBB0_5:
+.L.str:
+sym:
+ns::f(int):                              // @ns::f(int)
+	bl	foo
+	b	.LBB0_3
+	b.ne	.LBB0_3
+	cbz	x0, .LBB0_4
+	tbnz	w1, #3, .LBB0_5
+	adrp	x0, .L.str
+	add	x0, x0, :lo12:.L.str
+	ldr	x1, [x0, :got_lo12:sym]
+	bl	ns::f(int)
+	bl	other:foo
+	bl	main::foo]])
+for row, want in pairs({
+	[8] = 1,
+	[9] = 2,
+	[10] = 2,
+	[11] = 3,
+	[12] = 4,
+	[13] = 5,
+	[14] = 5,
+	[15] = 6,
+	[16] = 7,
+	[17] = false,
+	[18] = false,
+}) do
+	check("aarch64 label row " .. row, labels.target(branches, row, 1) or false, want)
+end
+
+local uops = require("uops")
+for name, case in pairs({ aarch64 = { aarch64, false }, intel = { intel, true } }) do
+	vim.b[case[1]].uops_inline = true
+	check("timed " .. name, uops.timed(case[1]), case[2])
+end
+
+local shown, warned, fetched = nil, {}, false
+vim.lsp.util.open_floating_preview = function(text)
+	shown = table.concat(text, "\n")
+end
+vim.notify = function(text)
+	warned[#warned + 1] = text
+end
+data.get = function()
+	fetched = true
+end
+vim.api.nvim_set_current_buf(aarch64)
+vim.api.nvim_win_set_cursor(0, { 14, 0 })
+uops.hover()
+check(
+	"aarch64 hover",
+	shown,
+	"`/rust/deps/hashbrown-0.16.1/src/raw/mod.rs:2794`\n---\nuops.info has no ARM measurements"
+)
+uops.inline(true)
+check("aarch64 inline", table.concat(warned, "\n"), "uops: uops.info has no ARM measurements")
+check("aarch64 fetches nothing", fetched, false)
 
 print(("%d/%d passed"):format(total - failed, total))
 os.exit(failed == 0 and 0 or 1)
