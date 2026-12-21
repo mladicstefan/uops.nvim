@@ -122,6 +122,18 @@ for id, want in pairs(cpus) do
 	check(id, table.concat(cpu.resolve(unpack(id)) or {}, " "), want)
 end
 
+-- /proc/cpuinfo as an ARM64 kernel prints it: no vendor_id, family or model.
+local open = io.open
+io.open = function()
+	local file = assert(io.tmpfile())
+	file:write("processor\t: 0\nmodel name\t: ARMv8 Processor rev 0 (v8l)\nCPU implementer\t: 0x41\n")
+	file:seek("set")
+	return file
+end
+local host = cpu.detect()
+io.open = open
+check("ARM host has no x86 id", vim.inspect({ host.id, host.archs, host.name }), vim.inspect({ nil, nil, "ARMv8 Processor rev 0 (v8l)" }))
+
 local index
 data.get("instructions.csv", forms.index, function(value, err)
 	index = value or error(err)
