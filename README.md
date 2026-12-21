@@ -49,6 +49,8 @@ output with demangled symbol names. AArch64 output works too, without the timing
   came from the line under the cursor.
 - Jumps from a call or branch to the label it names, including demangled names that a language
   server cannot follow.
+- Opens an assembly file as a list of its functions, one closed fold each, so one function can be
+  found in tens of thousands of lines of compiler output.
 - Keeps the normal hover: the `textDocument/hover` answer of any attached language server, for
   example [asm-lsp](https://github.com/bergercookie/asm-lsp), is shown below the timings. The
   instruction's definition is requested at the mnemonic, so it appears wherever the cursor is on
@@ -97,6 +99,7 @@ require("uops").setup({
 	inline = false,
 	inline_column = 48,
 	filetypes = { "asm", "nasm" },
+	tree = true,
 	uarch = nil,
 })
 ```
@@ -108,7 +111,8 @@ require("uops").setup({
 | `definition_keymap` | Normal-mode key mapped to `require("uops").definition()`, the jump to a label. Off by default; `"gd"` replaces `vim.lsp.buf.definition()` in assembly buffers and still falls back to it. |
 | `inline` | Show inline timings in every assembly buffer from the start. |
 | `inline_column` | Window column the inline timings are aligned to. Longer lines push them right. |
-| `filetypes` | Filetypes that get the mappings. |
+| `filetypes` | Filetypes that get the mappings and the tree view. |
+| `tree` | Open assembly buffers folded to one line per function (see [Tree view](#tree-view)). `false` leaves your fold settings alone. |
 | `uarch` | A uops.info microarchitecture such as `"ZEN4"`, or a list such as `{ "ADL-P", "ADL-E" }`. Overrides detection. |
 
 Microarchitecture names are the ones uops.info uses: `CON WOL NHM WSM SNB IVB HSW BDW SKL SKX KBL
@@ -177,6 +181,35 @@ replaced on every run. When nothing changed, cargo skips the build and the file 
 Neovim takes some short `.s` files for VAX assembly (filetype `vmasm`), and the plugin does not
 attach to those. `:Uops asm` corrects that for its own output; for files you open by hand, set
 `vim.g.asmsyntax = "asm"`.
+
+## Tree view
+
+Assembly buffers open folded, with one line per function:
+
+```
+std::rt::lang_start::<()>  10 insns
+demo::main  148 insns
+data and debug  2,341 lines
+```
+
+This changes how every assembly buffer looks when it opens. Set `tree = false` to turn it off;
+your own fold settings then apply.
+
+These are ordinary Neovim folds. A function's fold holds everything from its label to the next
+function, and opening it shows all of it. Whatever is not code, such as constants, exception tables
+and debug info, is folded into the `data and debug` lines between and after the functions. The
+lines before the first function stay visible.
+
+| Key | Action |
+|-----|--------|
+| `zo` / `zc` | Open / close the fold under the cursor. |
+| `zR` / `zM` | Open / close all folds. |
+| `zi` | Turn folding off and on again in this window. |
+
+`/name` finds a function and opens it. `:Uops definition` opens the function it jumps to. A
+function stays open until you close it, also when you visit another file in the same window and
+come back. Editing the text updates the folds and keeps the open ones open; reloading the file
+with `:edit` closes them again.
 
 ## Labels
 

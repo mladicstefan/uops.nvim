@@ -6,6 +6,7 @@ local data = require("uops.data")
 local forms = require("uops.forms")
 local labels = require("uops.labels")
 local source = require("uops.source")
+local tree = require("uops.tree")
 
 local M = {}
 
@@ -17,6 +18,7 @@ local config = {
 	inline = false,
 	inline_column = 48,
 	filetypes = { "asm", "nasm" },
+	tree = true,
 }
 local host, ready
 local brief = {}
@@ -281,6 +283,12 @@ local function map(buf, key, action, desc)
 	end
 end
 
+local function fold(buf)
+	if config.tree and vim.tbl_contains(config.filetypes, vim.bo[buf].filetype) then
+		vim.iter(vim.fn.win_findbuf(buf)):each(tree.apply)
+	end
+end
+
 local function attach(buf)
 	if not vim.api.nvim_buf_is_valid(buf) or not vim.tbl_contains(config.filetypes, vim.bo[buf].filetype) then
 		return
@@ -291,6 +299,7 @@ local function attach(buf)
 	if vim.b[buf].uops_inline == nil then
 		vim.b[buf].uops_inline = config.inline
 	end
+	fold(buf)
 	if not arm.detect(buf) then
 		warm()
 	end
@@ -321,6 +330,13 @@ function M.setup(opts)
 			vim.schedule(function()
 				attach(ev.buf)
 			end)
+		end,
+	})
+	-- BufWinEnter folds a file before it is first drawn; the others rebuild the folds after the text changed.
+	vim.api.nvim_create_autocmd({ "BufWinEnter", "TextChanged", "InsertLeave" }, {
+		group = "uops",
+		callback = function(ev)
+			fold(ev.buf)
 		end,
 	})
 	local commands = {

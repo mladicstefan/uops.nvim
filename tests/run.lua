@@ -8,6 +8,7 @@ local data = require("uops.data")
 local forms = require("uops.forms")
 local labels = require("uops.labels")
 local source = require("uops.source")
+local tree = require("uops.tree")
 
 local lines = {
 	["\tmovq\t%rdi, %rax"] = "MOV_89 (R64, R64)",
@@ -218,6 +219,195 @@ vim.api.nvim_buf_set_lines(code, 0, -1, false, {
 })
 for row, want in pairs({ [4] = 7, [6] = 1, [8] = 3, [9] = 1, [10] = false, [11] = false, [13] = 12, [1] = false }) do
 	check("label row " .. row, labels.target(code, row, 1) or false, want)
+end
+
+do
+	local fixtures = {
+		llvm = {
+			text = {
+				'\t.file\t"t.c"',
+				'\t.section\t.rodata.cst16,"aM",@progbits,16',
+				".LCPI0_0:",
+				"\t.zero\t16,128",
+				'\t.section\t.text._ZN4main1f17h0a1b2c3d4e5f6a7bE,"ax",@progbits',
+				"_ZN4main1f17h0a1b2c3d4e5f6a7bE:         # @f",
+				".Lfunc_begin0:",
+				"\t.cfi_startproc",
+				"# %bb.0:",
+				"\tpushq\t%rbp",
+				".Ltmp12:",
+				"\tjne\t.LBB0_3",
+				"# %bb.1:",
+				"\tnop",
+				".LBB0_3:",
+				"\tretq",
+				".Lfunc_end0:",
+				'\t.section\t.gcc_except_table,"a",@progbits',
+				"GCC_except_table0:",
+				"\t.byte\t255",
+				"\t.text",
+				"_RNvCshc65oa5DHTx_1t4main:",
+				"\tcallq\t_ZN4main1f17h0a1b2c3d4e5f6a7bE",
+				"\tretq",
+				"\t.type\tstr.0,@object",
+				"str.0:",
+				'\t.ascii\t"hi"',
+				'\t.section\t.debug_info,"",@progbits',
+				".L__unnamed_1:",
+				"\t.long\t1",
+			},
+			folds = {
+				"6-17 _ZN4main1f17h0a1b2c3d4e5f6a7bE  4 insns",
+				"18-21 data and debug  4 lines",
+				"22-25 _RNvCshc65oa5DHTx_1t4main  2 insns",
+				"26-30 data and debug  5 lines",
+			},
+		},
+		-- GCC writes the jump table `.L4` between two halves of `sw`, and inline asm brings its own numeric labels.
+		gcc = {
+			text = {
+				"\t.text",
+				"sw:",
+				".LFB0:",
+				"\tjmp\t*.L4(,%rdi,8)",
+				"\t.section\t.rodata",
+				".L4:",
+				"\t.quad\t.L3",
+				"\t.text",
+				".L3:",
+				".LVL3:",
+				"#APP",
+				"1:",
+				"\tdec\t%eax",
+				"\tjnz\t1b",
+				"#NO_APP",
+				"\tret",
+				".LFE0:",
+				"\t.section\t.rodata.str1.1",
+				".LC0:",
+				'\t.string\t"hi"',
+				'\t.section\t.text.startup,"ax",@progbits',
+				"main:",
+				"    ret",
+				"\t.data",
+				"counter:",
+				"\t.long\t5",
+			},
+			folds = {
+				"2-17 sw  4 insns",
+				"18-21 data and debug  4 lines",
+				"22-24 main  1 insns",
+				"25-26 data and debug  2 lines",
+			},
+		},
+		demangled = {
+			text = {
+				"std::rt::lang_start::<()>:",
+				"\tjmp\t<str as core::fmt::Display>::fmt",
+				"<str as core::fmt::Display>::fmt:",
+				"\tje\t.LBB1_1",
+				"\tnop",
+				".LBB1_1:",
+				"\tretq",
+			},
+			folds = { "1-2 std::rt::lang_start::<()>  1 insns", "3-7 <str as core::fmt::Display>::fmt  3 insns" },
+		},
+	}
+	local win = vim.api.nvim_get_current_win()
+	local function show(text)
+		local shown = vim.api.nvim_create_buf(true, true)
+		vim.api.nvim_buf_set_lines(shown, 0, -1, false, text)
+		vim.api.nvim_win_set_buf(win, shown)
+		return shown
+	end
+	local function folds()
+		local out, row = {}, 1
+		while row <= vim.fn.line("$") do
+			local last = vim.fn.foldclosedend(row)
+			if last > 0 then
+				out[#out + 1] = ("%d-%d %s"):format(row, last, vim.fn.foldtextresult(row))
+			end
+			row = math.max(row, last) + 1
+		end
+		return table.concat(out, "\n")
+	end
+	for name, fixture in pairs(fixtures) do
+		local shown = show(fixture.text)
+		tree.apply(win)
+		check("folds " .. name, folds(), table.concat(fixture.folds, "\n"))
+		local functions = {}
+		for _, fn in ipairs(tree.functions(shown)) do
+			functions[#functions + 1] = ("%d-%d %s  %d insns"):format(fn.first, fn.last, fn.name, fn.count)
+		end
+		local named = vim.tbl_filter(function(line)
+			return not line:find("data and debug", 1, true)
+		end, fixture.folds)
+		check("functions " .. name, table.concat(functions, "\n"), table.concat(named, "\n"))
+	end
+
+	local listing = show(fixtures.llvm.text)
+	check("function at a row", tree.at(listing, 12).name, "_ZN4main1f17h0a1b2c3d4e5f6a7bE")
+	check("no function at a data row", tree.at(listing, 19), nil)
+	tree.apply(win)
+	check("jump to a function", labels.jump(listing, 23, 1) and vim.fn.foldclosed(6), -1)
+	vim.cmd("normal! zM")
+	check("jump to a branch target", labels.jump(listing, 12, 1) and vim.fn.foldclosed(15), -1)
+	vim.cmd("26foldopen")
+	local kept = "18-21 data and debug  4 lines\n22-25 _RNvCshc65oa5DHTx_1t4main  2 insns"
+	local other = show({ "fn main() {", "}" })
+	check("other buffer's foldtext", vim.wo.foldtext, "foldtext()")
+	check("other buffer has no folds", vim.fn.foldlevel(1), 0)
+	vim.api.nvim_win_set_buf(win, listing)
+	tree.apply(win)
+	check("open folds after another buffer", folds(), kept)
+	vim.cmd.split()
+	tree.apply(0)
+	check("open folds in a split", folds(), kept)
+	vim.cmd.close()
+	vim.api.nvim_buf_set_lines(listing, 22, 22, false, { "\tnop" })
+	tree.apply(win)
+	check("open folds after an edit", folds(), (kept:gsub("22%-25(.*)2 insns", "22-26%13 insns")))
+	vim.cmd("setlocal nofoldenable")
+	vim.api.nvim_buf_set_lines(listing, 22, 23, false, {})
+	tree.apply(win)
+	check("folding stays off after an edit", vim.wo.foldenable, false)
+	vim.cmd("setlocal foldenable")
+	check("open folds after an edit with folding off", folds(), kept)
+
+	-- Without data the plugin loads nothing, so setup() can run here offline.
+	data.get = function() end
+	local function open(filetype, enabled)
+		require("uops").setup({ uarch = "ZEN4", tree = enabled })
+		local shown = vim.api.nvim_create_buf(true, true)
+		vim.api.nvim_buf_set_lines(shown, 0, -1, false, fixtures.demangled.text)
+		vim.bo[shown].filetype = filetype
+		vim.api.nvim_win_set_buf(win, shown)
+		local early = folds()
+		vim.wait(20)
+		return early, folds()
+	end
+	vim.wo[win].foldmethod, vim.wo[win].foldlevel = "indent", 7
+	local early, late = open("asm", false)
+	check(
+		"tree = false",
+		early .. late .. vim.wo.foldmethod .. vim.wo.foldlevel .. vim.wo.foldtext,
+		"indent7foldtext()"
+	)
+	early, late = open("asm", true)
+	check("folded when first shown", early, table.concat(fixtures.demangled.folds, "\n"))
+	check("folded after attach", late, early)
+	open("rust", true)
+	check("other filetypes", vim.wo.foldmethod .. vim.wo.foldlevel, "indent7")
+	other = show(fixtures.demangled.text)
+	vim.bo[other].filetype = "asm"
+	vim.wait(20)
+	check("filetype set after the buffer is shown", folds(), early)
+
+	-- The later checks count what setup() does for each assembly buffer.
+	for _, info in ipairs(vim.fn.getbufinfo({ buflisted = 1 })) do
+		vim.api.nvim_buf_delete(info.bufnr, { force = true })
+	end
+	vim.cmd("set foldmethod& foldlevel&")
 end
 
 local function buffer(text)
