@@ -52,6 +52,9 @@ output with demangled symbol names.
   instruction's definition is requested at the mnemonic, so it appears wherever the cursor is on
   the line; on a register you get the register's description as well. Lines that are not
   instructions get the plain language-server hover.
+- Does not wait for the language server: the timings appear as soon as you press the key, and the
+  definition is added to the same float when the server answers. On a very large file a language
+  server can take seconds to analyse the buffer after it opens.
 
 ## Requirements
 

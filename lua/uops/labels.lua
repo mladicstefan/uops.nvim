@@ -8,9 +8,13 @@ local function labels(buf)
 	if not entry or entry.tick ~= tick then
 		entry = { tick = tick, rows = {} }
 		for row, line in ipairs(vim.api.nvim_buf_get_lines(buf, 0, -1, false)) do
-			local name = line:gsub("%s+[#;].*$", ""):match("^(%S.-):%s*$") or line:match("^([%w_.$@]+):")
-			if name and not entry.rows[name] then
-				entry.rows[name] = row
+			local first = line:byte(1)
+			-- A label starts in column one; skipping indented lines keeps the scan fast on very large files.
+			if first and first ~= 9 and first ~= 32 then
+				local name = line:gsub("%s+[#;].*$", ""):match("^(%S.-):%s*$") or line:match("^([%w_.$@]+):")
+				if name and not entry.rows[name] then
+					entry.rows[name] = row
+				end
 			end
 		end
 		cache[buf] = entry

@@ -198,33 +198,33 @@ end
 
 function M.hover()
 	local buf, win = vim.api.nvim_get_current_buf(), vim.api.nvim_get_current_win()
+	local at = vim.api.nvim_win_get_cursor(win)
 	local line = vim.api.nvim_get_current_line()
 	local insn = asm.parse(line)
-	local out = insn and source.describe(buf, vim.api.nvim_win_get_cursor(win)[1]) or {}
-	local left, parts = 2, {}
+	local parts, left, first = { insn and source.describe(buf, at[1]) or {} }, 2, true
 	local function collect(i)
 		return function(lines)
-			parts[i] = lines
-			left = left - 1
-			if left > 0 or vim.api.nvim_get_current_buf() ~= buf then
+			parts[i], left = lines, left - 1
+			if vim.api.nvim_get_current_buf() ~= buf or not vim.deep_equal(vim.api.nvim_win_get_cursor(win), at) then
 				return
 			end
-			if #out > 0 and #parts[1] > 0 then
-				out[#out + 1] = "---"
+			local out = {}
+			for j = 1, 3 do
+				if parts[j] and #parts[j] > 0 then
+					out[#out + 1] = #out > 0 and "---" or nil
+					vim.list_extend(out, parts[j])
+				end
 			end
-			vim.list_extend(out, parts[1])
-			if #out > 0 and #parts[2] > 0 then
-				out[#out + 1] = "---"
-			end
-			vim.list_extend(out, parts[2])
 			if #out == 0 then
-				return vim.notify("No information available")
+				return left == 0 and vim.notify("No information available")
 			end
-			vim.lsp.util.open_floating_preview(out, "markdown", { focus_id = "uops", max_width = 100 })
+			-- The timings show at once; a slower language server answer replaces the float when it arrives.
+			vim.lsp.util.open_floating_preview(out, "markdown", { focus_id = "uops", focus = first, max_width = 100 })
+			first = false
 		end
 	end
-	measurements(insn, line, collect(1))
-	definition(buf, win, insn, collect(2))
+	measurements(insn, line, collect(2))
+	definition(buf, win, insn, collect(3))
 end
 
 function M.source()
