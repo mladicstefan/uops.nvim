@@ -1,7 +1,7 @@
 # uops.nvim
 
-uops.nvim is a Neovim plugin for reading assembly. It builds the assembly of the Rust or C file
-you are editing, or disassembles a compiled file, and opens the result folded to one line per
+uops.nvim is a Neovim plugin for reading assembly. It builds the assembly of the Rust, C or C++
+file you are editing, or disassembles a compiled file, and opens the result folded to one line per
 function. On an instruction line the hover, `vim.lsp.buf.hover()` on `K`, also shows what that
 instruction costs on your CPU: latency, throughput, micro-op count and port usage from
 [uops.info](https://uops.info). The definition from your language server follows below.
@@ -10,8 +10,8 @@ instruction costs on your CPU: latency, throughput, micro-op count and port usag
 
 Run `:checkhealth uops` first. It shows which of the optional tools you have.
 
-1. Build the assembly of the file you are editing. Open a Rust or C file, put the cursor on a
-   line inside a function, and run:
+1. Build the assembly of the file you are editing. Open a Rust, C or C++ file, put the cursor
+   on a line inside a function, and run:
 
    ```
    :Uops asm
@@ -21,7 +21,8 @@ Run `:checkhealth uops` first. It shows which of the optional tools you have.
    source. A second run without changes reopens the saved result.
 
 2. Choose a target or pass flags. In a crate, words before a `--` go to cargo and words after it
-   go to rustc. For a C file every word goes to `cc`.
+   go to rustc. For a C or C++ file every word goes to the compiler, which comes from
+   `compile_commands.json`, `$CC` or `$CXX`.
 
    ```
    :Uops asm --bin server
@@ -51,8 +52,8 @@ Run `:checkhealth uops` first. It shows which of the optional tools you have.
    require("uops").setup({ source_keymap = "gs", definition_keymap = "gd" })
    ```
 
-7. Make the names readable. `:Uops asm` already demangles Rust names. In a `.s` file you built
-   some other way, run `:Uops demangle`. One undo restores the mangled names.
+7. Make the names readable. `:Uops asm` already demangles Rust and C++ names. In a `.s` file you
+   built some other way, run `:Uops demangle`. One undo restores the mangled names.
 
 8. Ask an AI about the code. `:Uops ai` sends the function under the cursor. With a visual
    selection it sends only those lines. Words after `ai` replace the default instruction.
@@ -111,8 +112,9 @@ timings.
   scan a whole function for its expensive lines.
 - Maps an instruction back to the source line it was compiled from, when the assembly carries
   debug info, and jumps there.
-- Builds the assembly of the Rust or C file you are editing and opens it at the instruction that
-  came from the line under the cursor.
+- Builds the assembly of the Rust, C or C++ file you are editing and opens it at the instruction
+  that came from the line under the cursor. A C or C++ project is built with its own compiler and
+  flags, from `compile_commands.json`.
 - Disassembles a compiled program, library or object file and opens it the same way: one fold per
   function, with timings, hover and jumps.
 - Demangles Rust and C++ symbol names: `demo::collatz` instead of `_RNvCs81ahtH15XsZ_4demo7collatz`
@@ -140,7 +142,7 @@ timings.
 - Optional: [asm-lsp](https://github.com/bergercookie/asm-lsp) for the instruction definitions,
   with its diagnostics off as described [below](#demangled-output-and-asm-lsp-errors)
 - Optional: assembly compiled with debug info, `-g`, for the source lines
-- Optional: `cargo`, `rustc` and `cc` for [`:Uops asm`](#assembly-from-source)
+- Optional: `cargo`, `rustc` or a C and C++ compiler for [`:Uops asm`](#assembly-from-source)
 - Optional: [rustfilt](https://crates.io/crates/rustfilt) for readable Rust names, installed
   with `cargo install rustfilt`
 - Optional: `c++filt`, part of GNU binutils, or `llvm-cxxfilt`, part of LLVM, for readable C++
@@ -163,7 +165,7 @@ With lazy.nvim:
 { "mladicstefan/uops.nvim", ft = { "asm", "nasm" }, cmd = "Uops", opts = {} }
 ```
 
-`cmd` makes `:Uops asm` available in a Rust or C buffer before you open any assembly file.
+`cmd` makes `:Uops asm` available in a Rust, C or C++ buffer before you open any assembly file.
 
 ## Configuration
 
@@ -198,7 +200,7 @@ require("uops").setup({
 | `inline_column` | Window column the inline timings are aligned to. Longer lines push them right. |
 | `filetypes` | Filetypes that get the mappings and the tree view. |
 | `tree` | Open assembly buffers folded to one line per function, as [Tree view](#tree-view) describes. `false` leaves your fold settings alone. |
-| `demangle` | Demangle the output of `:Uops asm` for Rust files and compiled files. |
+| `demangle` | Demangle the output of `:Uops asm`. |
 | `ai_prompt` | The instruction at the top of what `:Uops ai` sends. Words typed after `:Uops ai` replace it for that call. |
 | `ai_command` | The command `:Uops ai` sends the prompt to, as a list. [Send to AI](#send-to-ai) has the details. `false` copies the prompt to the clipboard. |
 | `ai_keymap` | Key that sends the function under the cursor in normal mode and the selection in visual mode. Off by default. |
@@ -215,7 +217,7 @@ ZEN4 ZEN5`.
 | `:Uops`, `:Uops hover` | Show the hover for the current line. |
 | `:Uops inline` | Toggle inline timings in the current buffer. |
 | `:Uops source` | Jump to the source line the current instruction was compiled from. |
-| `:Uops asm [args]` | Build the current Rust or C file to assembly and open it at the current line. |
+| `:Uops asm [args]` | Build the current Rust, C or C++ file to assembly and open it at the current line. |
 | `:Uops asm FILE [function ...]` | Disassemble a [compiled file](#compiled-files), or only the named functions of it. |
 | `:Uops ai [instruction]` | Send the function under the cursor, or the selected lines, to an AI command and show the reply. |
 | `:Uops definition` | Jump to the label named on the current line. |
@@ -231,18 +233,20 @@ own mappings.
 
 ## Assembly from source
 
-`:Uops asm` in a Rust or C file compiles that file in the background. It opens the assembly in the
-same window and puts the cursor on the first instruction that came from the line you were on. A line
-that produced no code goes to the next one that did, and a message says so when that code is outside
-the function you were in. Ctrl-O returns to the source. The file on disk is what gets built, so save
-first. Compiler errors go to the quickfix list. If you are typing when the build ends, the result
-opens once you are back in normal mode.
+`:Uops asm` in a Rust, C or C++ file compiles that file in the background. It opens the assembly in
+the same window and puts the cursor on the first instruction that came from the line you were on. A
+line that produced no code goes to the next one that did. In a Rust file a message says so when that
+code is outside the function you were in. Ctrl-O returns to the source. The file on disk is what gets
+built, so save first. Compiler errors go to the quickfix list. If you are typing when the build ends,
+the result opens once you are back in normal mode.
 
 | File | Command |
 |------|---------|
 | Rust, with a `Cargo.toml` above it | `cargo rustc --release` |
 | Rust, no `Cargo.toml` | `rustc -O` |
-| C | `cc -O2` |
+| C or C++, with a `compile_commands.json` | the compiler and flags it names |
+| C, no `compile_commands.json` | `$CC -O2`, or `cc -O2` |
+| C++, no `compile_commands.json` | `$CXX -O2`, or `c++ -O2` |
 
 Words after `asm` go to the compiler. For a crate, words before a `--` go to cargo and words
 after it to rustc:
@@ -253,11 +257,14 @@ after it to rustc:
 :Uops asm +stable -- -C target-cpu=native
 ```
 
-Without a `Cargo.toml` every word goes straight to `rustc` or `cc`, so leave the `--` out:
-`:Uops asm -C target-cpu=native`. The plugin builds a lone Rust file in the 2021 edition. Code with
-let chains needs `:Uops asm --edition 2024`. Code that only the 2015 edition takes, such as bare
-trait objects, `async` as a name, `try!` or the `use` paths of that time, needs
-`:Uops asm --edition 2015`. A file without a `main` function is built as a library.
+Without a `Cargo.toml` every word goes straight to the compiler, so leave the `--` out:
+`:Uops asm -C target-cpu=native`, or `:Uops asm -O3` in a C file. In a C or C++ project they come
+after the project's own flags and override them.
+
+The plugin builds a lone Rust file in the 2021 edition. Code with let chains needs
+`:Uops asm --edition 2024`. Code that only the 2015 edition takes, such as bare trait objects,
+`async` as a name, `try!` or the `use` paths of that time, needs `:Uops asm --edition 2015`. A file
+without a `main` function is built as a library.
 
 In a package with several targets, such as a library and binaries, `:Uops asm` builds the target
 the current file belongs to: `src/bin/server.rs` gives `--bin server`, and a file under
@@ -292,19 +299,18 @@ With link-time optimisation, `lto` in the release profile, or with several codeg
 writes several assembly files, and the plugin cannot show them as one. For a crate with
 `lto = "thin"`, use `:Uops asm --config profile.release.lto=false`.
 
-The build carries line tables only: `-C debuginfo=line-tables-only` for Rust and `-g1` for C.
-The plugin removes the `.debug_*` sections before the file opens, which keeps the file small and
-the language server fast. It builds crates with `codegen-units=1` to get one file, so inlining
+The build carries line tables only: `-C debuginfo=line-tables-only` for Rust and `-g1` for C and
+C++. The plugin removes the `.debug_*` sections before the file opens, which keeps the file small
+and the language server fast. It builds crates with `codegen-units=1` to get one file, so inlining
 can differ from your normal release build. This build also replaces `target/release/NAME` until
 the next `cargo build --release`.
 
-The plugin demangles the output of a Rust file with `rustfilt`. `demangle = false` in `setup()`
-leaves the names as the compiler wrote them. The names lose their hashes unless two functions
-would end up with the same name, as the instances of a generic function do with legacy mangling.
-The whole file then keeps the hashes, as in `core::ptr::drop_in_place::h0a1b2c3d4e5f6a7b`. A few
-names that not even hashes tell apart, such as two functions called `g` in two blocks of one
-function, stay mangled. Without `rustfilt`, or when it fails, all Rust names stay mangled.
-`:Uops demangle` does the same to a file you built some other way, and to its C++ names.
+`:Uops asm` demangles Rust and C++ names. `demangle = false` in `setup()` leaves them as the compiler
+wrote them. Rust names go through `rustfilt`. They lose their hashes unless two functions would end up
+with the same name, as the instances of a generic function do with legacy mangling. The whole file
+then keeps the hashes, as in `core::ptr::drop_in_place::h0a1b2c3d4e5f6a7b`. A few names that not even
+hashes tell apart, such as two functions called `g` in two blocks of one function, stay mangled.
+Without `rustfilt`, or when it fails, all Rust names stay mangled.
 
 C++ names go through `c++filt`. `llvm-cxxfilt` gets the ones that `c++filt` does not know, such as
 functions with a concept from Clang, and all of them when `c++filt` is missing or fails. These names
@@ -323,24 +329,80 @@ stay mangled:
   `std::enable_if<sizeof (char) < 4, int>::type f<char>(char)` or a constraint with
   `requires { a < b; }`. The plugin could not tell where such a name ends in an operand.
 
-`:Uops asm` keeps its output in `stdpath("cache")/uops-asm`, one file per source file, arguments and
-`demangle` setting. A second run without changes opens that file again and does not demangle it a
-second time. For a crate, cargo decides whether anything changed. Like `cargo build`, that misses a
-source file you replaced with an older copy, as `mv` and `rsync -a` do. Save the file to build it
-again. A file without a `Cargo.toml` is compiled again only when it changed, or a file it pulls in
-with `mod` or `#include` did, or you changed the Rust toolchain. A new C compiler alone does not
-rebuild such a file, and neither does a changed environment variable that the code reads with
-`env!`, so save the file to build it again. If you edited the opened assembly without saving, or ran
-`:Uops demangle` on it, your version stays and a message says so. `:e!` and another `:Uops asm`
-bring the build back.
+`:Uops demangle` does the same to a file you built some other way. When a tool is missing, `:Uops asm`
+says so once. After you install it, the next `:Uops asm` builds the file again.
+
+`:Uops asm` keeps its output in `stdpath("cache")/uops-asm`, one file per source file, build command
+and `demangle` setting, so each set of flags you try keeps its own. The plugin never removes anything
+there. You can delete all of it at any time. A second run without changes opens that file again and
+does not demangle it a second time. For a crate, cargo decides whether anything changed. Like
+`cargo build`, that misses a source file you replaced with an older copy, as `mv` and `rsync -a` do.
+Save the file to build it again.
+
+A file without a `Cargo.toml` is compiled again only when it changed, a file it pulls in with `mod`
+or `#include` did, you changed the Rust toolchain, or the command that builds a C or C++ file is
+another one, for example after a change to `$CC`, `$PATH`, `$CPATH` or `compile_commands.json`, or
+when `cc` becomes a link to another compiler. Without a `compile_commands.json` the compiler runs in
+Neovim's current directory, so after `:cd` it builds the file again. The plugin does not notice some
+changes: an environment variable that Rust code reads with `env!`, a new version of the C compiler,
+an edited wrapper script around it, another compiler behind a `cc` that is a link to `ccache`, a new
+header that comes earlier on the `-I` path or that `__has_include` asks for, a response file named in
+another response file, and a C++ module that clang imports. Save the source file to build it again.
+`zig cc` does not report which files it read, so the plugin runs it every time.
+
+If you edited the opened assembly without saving, or ran `:Uops demangle` on it, your version stays
+and a message says so. `:e!` and another `:Uops asm` bring the build back.
 
 Neovim takes some short `.s` files for VAX assembly and gives them the filetype `vmasm`. The
 plugin does not attach to those. `:Uops asm` corrects that for its own output. For files you open
 by hand, set `vim.g.asmsyntax = "asm"`.
 
+### C and C++ projects
+
+`:Uops asm` runs the compiler that `compile_commands.json` names, with the flags it lists. That file
+decides which program is executed, so look at it before you run `:Uops asm` in a project you do not
+trust. The message at the start of a build says which directory it is in. The plugin ignores a
+`compile_commands.json` that belongs to another user than you or root, and says so. It starts the
+compiler directly, without a shell.
+
+The plugin looks for the file where clangd does: in the directory of the source file and its `build`
+directory, then the same in each directory above. CMake writes it with
+`-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`, and Meson always does. If your build directory has another
+name, link the file into the project: `ln -s out/compile_commands.json .`
+
+The compiler runs in the directory the entry names, and relative paths after `:Uops asm` start there
+too. The plugin keeps the project's flags, including its optimisation level. It leaves out the ones
+that set the output or the format of the messages, those for link-time optimisation, which make the
+compiler write something other than assembly, and those that write more files, such as dependency
+files, dumps and split debug info. The files of your own build stay as they are. When a file has
+several entries, the first one counts.
+
+- A source file without an entry, such as a new one, gets the flags of a source file in the same
+  language: one in the same directory, or else the nearest one. Of equally near ones, those in `test`,
+  `tests` and `build` directories come last. The message names that file.
+- For a header the plugin builds the source file of the same name, wherever it is: `src/json.cpp`
+  for `include/json.hpp`. Of several, it takes the one whose directories have the same names, such as
+  `src/b/util.cpp` for `include/b/util.hpp`. Without one of the same name it builds the nearest
+  source file. It opens at the code that came from the header, and the message names the file it
+  built. When that file does not include the header, or does not use the line you are on, there is no
+  code for the line.
+- Without a `compile_commands.json` the plugin compiles a header itself. Inline functions, unused
+  `static` functions and templates have no code there.
+- gcc does not find the profile for `-fprofile-use`, because it looks beside the output. The code
+  you see is built without it, and a message says so. With `-Werror` the build fails.
+- With gcc, Meson and `cpp_pch`, a release build stops with "No such file or directory" for the
+  precompiled header. gcc cannot combine line tables with a header that was precompiled without
+  them, and Meson does not tell it where the plain header is. Name that directory, seen from the
+  build directory: `:Uops asm -I../pch`.
+- Precompiled headers with clang, C++ modules and generated headers exist only after a build, so
+  build the project first. `:Uops asm` in a module interface file writes the compiled module again,
+  and the next build compiles the files that import it.
+
+`$CC` and `$CXX` can hold several words, such as `ccache gcc` or `zig cc`.
+
 ## Compiled files
 
-When the first word after `asm` is an existing file that is not Rust or C source, the plugin
+When the first word after `asm` is an existing file that is not Rust, C or C++ source, the plugin
 disassembles it instead, whatever buffer you are in:
 
 ```

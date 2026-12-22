@@ -1,10 +1,12 @@
 vim.opt.rtp:prepend(vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h:h"))
 -- The tests edit temporary files; without this each one leaves a swap file in the real state directory.
 vim.o.swapfile = false
+vim.env.CC, vim.env.CXX = nil, nil
 
 local arm = require("uops.arm")
 local asm = require("uops.asm")
 local build = require("uops.build")
+local compiler = require("uops.compiler")
 local cpu = require("uops.cpu")
 local data = require("uops.data")
 local demangle = require("uops.demangle")
@@ -2040,8 +2042,18 @@ else
 	local text, err, missing = demangled({ "_Z1gv:" })
 	vim.env.PATH = path
 	check("without c++filt the names stay", text, "_Z1gv:")
-	check("missing c++filt", err, "c++filt not found, C++ names stay mangled (install binutils or LLVM)")
+	check("missing c++filt", err, "no c++filt, C++ names stay mangled (install binutils or LLVM)")
 	check("missing c++filt is not a failure", missing, true)
+	local executable = vim.fn.executable
+	vim.fn.executable = function(tool)
+		return tool == "rustfilt" and 0 or executable(tool)
+	end
+	vim.system = function(cmd, ...)
+		return spawn({ "sh", "-c", "exit 3" }, ...)
+	end
+	missing = select(3, demangled({ "_ZN4demo4main17h926b88e422323937E:", "_Z1gv:" }))
+	vim.fn.executable, vim.system = executable, spawn
+	check("a failure beside a missing tool is one", missing, false)
 end
 
 local tmp = vim.fn.tempname()
@@ -2064,6 +2076,8 @@ vim.fn.mkdir(build.dir, "p")
 
 local cargo = "cargo rustc --release --message-format=json "
 local rustc = "rustc -O -C debuginfo=line-tables-only --emit asm --emit dep-info=o.s.d -o o.s "
+local plain = "-S -o o.s -gdwarf-5 -g1 -gno-split-dwarf -Wno-invalid-pch "
+local ours = plain .. "-MD -MF o.s.d "
 local cargo_flags = "-- --emit asm=o.s -C debuginfo=line-tables-only -C codegen-units=1"
 for _, case in ipairs({
 	{ crate, "", cargo .. cargo_flags, vim.fs.joinpath(tmp, "crate") },
@@ -2098,13 +2112,224 @@ for _, case in ipairs({
 		"",
 		rustc .. "--edition=2021 " .. tmp .. "/my.prog.rs",
 	},
-	{ c, "-m32 -DN=1", "cc -O2 -g1 -S -o o.s -MMD -MF o.s.d -m32 -DN=1 " .. c },
-	{ "/a/b.cpp", "", false },
+	{ c, "-m32 -DN=1", "cc -O2 " .. ours .. "-m32 -DN=1 -fno-lto " .. c, nil, vim.uv.cwd() },
+	{ "/a/b.cpp", "", "c++ -O2 " .. ours .. "-fno-lto /a/b.cpp", nil, vim.uv.cwd() },
+	{ "/a/b.hpp", "", "c++ -O2 -x c++ " .. ours .. "-fno-lto /a/b.hpp", nil, vim.uv.cwd() },
+	{ "/a/b.py", "", false },
 	{ "", "", false },
 }) do
-	local cmd, cwd = build.command(case[1], vim.split(case[2], " ", { trimempty = true }), "o.s")
+	local cmd, cwd, dir = build.command(case[1], vim.split(case[2], " ", { trimempty = true }), "o.s")
 	check("command " .. case[1] .. " " .. case[2], cmd and table.concat(cmd, " ") or false, case[3])
 	check("cwd " .. case[1] .. " " .. case[2], cwd, case[4])
+	check("directory " .. case[1] .. " " .. case[2], dir, case[5])
+end
+
+for text, want in pairs({
+	["  gcc  -O2\t-c "] = "gcc|-O2|-c",
+	[ [[g\ cc -DA="a b" '-DB="c d"' "-DC=\"e\"" -DD=\"f\ g\"]] ] = [[g cc|-DA=a b|-DB="c d"|-DC="e"|-DD="f g"]],
+	[ [["a\-b" a\-b 'a\' "\\" "" x''y]] ] = [[a\-b|a-b|a\|\||xy]],
+	["$(id) `id` ; $HOME *"] = "$(id)|`id`|;|$HOME|*",
+	[ [["open a\]] ] = [[open a\]],
+	["gcc \\\n -O2 \\\n-c a\\\nb"] = "gcc|-O2|-c|ab",
+	[""] = "",
+}) do
+	check("words of " .. text, table.concat(compiler.words(text), "|"), want)
+end
+
+-- `true`: all of it stays.
+for text, want in pairs({
+	["-Xclang -fcolor-diagnostics -O2"] = true,
+	["-Xarch_host -c -Xlinker -o"] = true,
+	["-Xclang -include -Xclang pch.h -Xpreprocessor -DX"] = true,
+	["-Xpreprocessor -MMD -Xpreprocessor m.d -Xpreprocessor -DX"] = "-Xpreprocessor -DX",
+	["-Xclang -dependency-file -Xclang m.d -Xclang -MT -Xclang m.o -Xclang -sys-header-deps -O1"] = "-O1",
+	["-Xclang -MT -Xclang -MF -Xclang -O1"] = "-Xclang -O1",
+	["-Xclang -header-include-file -Xclang h.txt -Xclang -MP -O1"] = "-O1",
+	["-Wp,-MMD -Wp,m.d -Wp,-MMD -O1 -Wp,m.d,-DX"] = "-O1 -Wp,-DX",
+	["-save-stats -save-stats=obj --save-stats=cwd -O1"] = "-O1",
+	["-fdeps-file=d -fdeps-target=t -fdeps-format=p1689r5 --lto=thin -O1"] = "-O1",
+	["--debug-prefix-map=/p=. --file-prefix-map=/p=. --macro-prefix-map=/p=."] = "-fmacro-prefix-map=/p=. --macro-prefix-map=/p=.",
+	["-mllvm -openmp-opt-disable=true -mllvm -opt-bisect-limit=-1"] = true,
+	["-I -o -D -c -U -S -include -MD -isystem -flto -x c --param -M --sysroot -E"] = true,
+	["-include /p/a.c -DX"] = true,
+	["-O2 -Xclang"] = true,
+	["-o a.o -MF -c -MT -x -MQ -Xclang -MJ -I -O2"] = "-O2",
+	["-dumpdir d --serialize-diagnostics -c -gen-cdb-fragment-path c -fdiagnostics-format msvc -O1"] = "-O1",
+	["-O1 -- /p/a.c"] = "-O1",
+	["--output=a.o -O1"] = "-O1",
+	["-fsyntax-only -O1"] = "-O1",
+	["-fcolor-diagnostics -O1"] = "-O1",
+	["-fdiagnostics-format=sarif-file -O1"] = "-O1",
+	["-fdiagnostics-add-output=sarif:file=x -O1"] = "-O1",
+	["--save-temps -save-temps=obj -O1"] = "-O1",
+	["-ftime-trace=t.json -O1"] = "-O1",
+	["-fopt-info-vec=v.txt -O1"] = "-O1",
+	["-fdump-tree-all=t.txt -O1"] = "-O1",
+	["-fsave-optimization-record -foptimization-record-file=r.yml -O1"] = "-O1",
+	["-fproc-stat-report=p.csv -fprofile-note=n.gcno -O1"] = "-O1",
+	["-Wp,-DX,-MMD,f.d,-UY -Wp,-MD,f.d -Wp,-MP,-DZ -Wp,-DA"] = "-Wp,-DX,-UY -Wp,-DZ -Wp,-DA",
+	["-fdebug-prefix-map=/p=. -ffile-compilation-dir=. -ffile-prefix-map=/p=."] = "-fmacro-prefix-map=/p=.",
+}) do
+	local kept = compiler.flags({ words = "cc " .. text, dir = "/p", path = "/p/a.c" })
+	check("flags of " .. text, table.concat(kept, " "), "cc " .. (want == true and text or want))
+end
+
+-- Whatever is in the entry that would change what is written, or where, goes. The rest stays in its order.
+do
+	local function database(name, entries)
+		return write(name, type(entries) == "string" and entries or vim.json.encode(entries))
+	end
+	local function command(path, ...)
+		local cmd, root, dir, about = build.command(vim.fs.joinpath(tmp, path), { ... }, "o.s")
+		return cmd and table.concat(cmd, " ") or root, dir, about
+	end
+	local at = vim.fs.joinpath(tmp, "db")
+	database("db/build/compile_commands.json", {
+		"not an entry",
+		{ file = "no directory", command = "gcc" },
+		{
+			directory = "..",
+			file = "src/main.c",
+			arguments = vim.split(
+				"tools/cc -c -Iinc -o main.o -DX=1 -MD -MT x -MFmain.d -MQ y -MP -Wp,-MMD,z --write-dependencies -flto=thin "
+					.. "-fwhole-program-vtables -emit-llvm -save-temps=obj -fdiagnostics-color=always -O1 -x c ./src/main.c -g3",
+				" "
+			),
+		},
+		{ directory = "..", file = "src/main.c", command = "gcc -O3 -c src/main.c" },
+		{
+			directory = at,
+			file = at .. "/src/widget.cpp",
+			command = "g++ -std=c++20 -o w.o -c " .. at .. "/src/widget.cpp",
+		},
+		{ directory = at, file = at .. "/lib/other.cpp", command = "g++ -DLIB -c lib/other.cpp" },
+		{ directory = at, file = at .. "/src/hidden.cc", command = "g++ @all.rsp" },
+	})
+	local want = at .. "/tools/cc -Iinc -DX=1 -O1 -x c -g3 " .. ours
+	local got, dir, about = command("db/src/main.c", "-O3")
+	check("entry", got, want .. "-O3 -fno-lto ./src/main.c")
+	check("entry runs in its directory", dir, at)
+	check("entry has no stand-in", about.source, nil)
+	check("entry names its compile_commands.json", about.database, vim.fn.fnamemodify(at, ":~") .. "/build")
+	check("an entry is not changed by using it", command("db/src/main.c"), want .. "-fno-lto ./src/main.c")
+	check("source file in a response file", command("db/src/hidden.cc"), "g++ @all.rsp " .. ours .. "-fno-lto")
+
+	local widget = "g++ -std=c++20 " .. ours .. "-fno-lto " .. at .. "/src/"
+	got, dir, about = command("db/include/widget.hpp")
+	check("a header is built in the source file of its name", got, widget .. "widget.cpp")
+	check("a header has a stand-in", about.source .. tostring(about.header), "src/widget.cpptrue")
+	got, dir, about = command("db/src/new.cpp")
+	check("a file without an entry gets the flags of its neighbour", got, widget .. "new.cpp")
+	check("borrowed flags have a source", about.source .. tostring(about.header), "src/widget.cppfalse")
+	check("the nearest neighbour", command("db/lib/new.cpp"):find("-DLIB", 1, true) ~= nil, true)
+	check("a C file gets no C++ flags", command("db/lib/new.c"), want .. "-fno-lto " .. at .. "/lib/new.c")
+
+	-- As clangd does: the nearest directory, and there the file itself before the one in build/.
+	database("db/lib/compile_commands.json", { { directory = at, file = "lib/new.c", command = "near -c lib/new.c" } })
+	check("the nearest compile_commands.json", command("db/lib/new.c"), "near " .. ours .. "-fno-lto lib/new.c")
+	database(
+		"db/lib/build/compile_commands.json",
+		{ { directory = at, file = "lib/new.c", command = "deep lib/new.c" } }
+	)
+	check("build/ comes second", command("db/lib/new.c"):find("^near ") ~= nil, true)
+	database("db/lib/compile_commands.json", { { directory = at, file = "lib/new.c", command = "newer -c lib/new.c" } })
+	check("a regenerated compile_commands.json", command("db/lib/new.c"):find("^newer ") ~= nil, true)
+
+	-- A directory of that name, and a file somebody else could have put there.
+	vim.fn.mkdir(tmp .. "/db/src/compile_commands.json", "p")
+	check("a directory is no compile_commands.json", command("db/src/main.c"), want .. "-fno-lto ./src/main.c")
+	vim.uv.fs_symlink(write("db/src/main.c", ""), tmp .. "/linked.c")
+	check("a link to a file with an entry", command("linked.c"), want .. "-fno-lto ./src/main.c")
+	local owner, stat = nil, vim.uv.fs_stat
+	vim.uv.fs_stat = function(path)
+		local found = stat(path)
+		if found and vim.fs.basename(path) == "compile_commands.json" then
+			found.uid = owner
+		end
+		return found
+	end
+	owner = 0
+	check("root's compile_commands.json", command("db/src/main.c"), want .. "-fno-lto ./src/main.c")
+	owner = vim.uv.getuid() + 1
+	got, dir, about = command("db/src/main.c")
+	check("another user's compile_commands.json", got:find("^cc %-O2 ") ~= nil, true)
+	check("it is reported", about.ignored, vim.fn.fnamemodify(at, ":~") .. "/build/compile_commands.json")
+	vim.uv.fs_stat = stat
+
+	-- Which source file stands in for one without an entry.
+	local function entries(...)
+		return vim.tbl_map(function(file)
+			return { directory = tmp .. "/near", file = file, command = "cc -c " .. file }
+		end, { ... })
+	end
+	local files = entries(
+		"src/avx512/sum.c",
+		"src/avx512/util.c",
+		"src/main.c",
+		"top.c",
+		"src/a/util.cpp",
+		"src/b/util.cpp",
+		"inc/other.cpp",
+		"app/main.cpp",
+		"src/json.cpp",
+		"pair/one.c",
+		"pair/two.c",
+		"tie/y/z/f.cpp",
+		"even/tests/net/socket.cpp",
+		"even/build/mocs_compilation.cpp",
+		"even/src/net/socket.cpp",
+		"even/src/main.cpp"
+	)
+	files[#files + 1] = { directory = tmp, file = "near/inc/c/cmake_pch.hxx.cxx", command = "c++ -x c++-header" }
+	files[#files + 1] = { directory = tmp, file = "near/inc/c/pch.cpp", arguments = { "c++", "-xc++-header", 3 } }
+	files[#files + 1] = { directory = tmp, file = "near/inc/c/pch.h", arguments = { "c++", "-x", "c++-header" } }
+	vim.list_extend(files, { 1, true, vim.NIL })
+	files[#files + 1] = { directory = tmp, file = "near/null.c", arguments = vim.NIL, command = "null -c near/null.c" }
+	database("near/compile_commands.json", files)
+	for path, name in pairs({
+		["src/avg.c"] = "src/main.c",
+		["src/avx512/new.c"] = "src/avx512/sum.c",
+		["src/avx/new.c"] = "src/main.c",
+		["src/new/util.c"] = "src/main.c",
+		["pair/new/two.c"] = "pair/two.c",
+		["tie/x/new.cpp"] = "tie/y/z/f.cpp",
+		["even/include/net/socket.hpp"] = "even/src/net/socket.cpp",
+		["even/include/app.hpp"] = "even/src/main.cpp",
+		["even/tests/new.cpp"] = "even/tests/net/socket.cpp",
+		["app/json.hpp"] = "src/json.cpp",
+		["inc/b/util.hpp"] = "src/b/util.cpp",
+		["inc/a/util.hpp"] = "src/a/util.cpp",
+		["inc/new.hpp"] = "inc/other.cpp",
+		["inc/c/new.hpp"] = "inc/other.cpp",
+		["inc/c/pch.h"] = "inc/other.cpp",
+	}) do
+		check("nearest to " .. path, select(3, command("near/" .. path)).source, name)
+	end
+	check("arguments of null", command("near/null.c"), "null " .. ours .. "-fno-lto near/null.c")
+	local unclear = tmp .. "/lone.h"
+	check("a header of a C++ buffer", build.command(unclear, {}, "o.s", false, "cpp")[1], "c++")
+	check("a header of a C buffer", build.command(unclear, {}, "o.s", false, "c")[1], "cc")
+
+	vim.env.CC, vim.env.CXX = "ccache 'my cc'", ""
+	check("no entries", command("lone.c"), "ccache my cc -O2 " .. ours .. "-fno-lto " .. tmp .. "/lone.c")
+	check("empty CXX", command("lone.cc"), "c++ -O2 " .. ours .. "-fno-lto " .. tmp .. "/lone.cc")
+	vim.env.CC = "/opt/zig cc"
+	check("zig", command("lone.c"), "/opt/zig cc -O2 " .. plain .. "-fno-lto " .. tmp .. "/lone.c")
+	vim.env.CC = "ccache zig cc"
+	check("zig after a wrapper", command("lone.c"), "ccache zig cc -O2 " .. plain .. "-fno-lto " .. tmp .. "/lone.c")
+	vim.env.CC, vim.env.CXX = nil, nil
+	database("empty/compile_commands.json", "[]")
+	check("empty compile_commands.json", command("empty/a.c"), "cc -O2 " .. ours .. "-fno-lto " .. tmp .. "/empty/a.c")
+	for bad, why in pairs({
+		['[{"directory": '] = "T_END at byte 17",
+		['[{"directory": <<<<'] = "invalid token at byte 16",
+		['{"a": 1}'] = "not a list",
+		["3"] = "not a list",
+		[""] = "T_END at byte 2",
+	}) do
+		local file = database("bad/compile_commands.json", bad)
+		check("broken " .. bad, command("bad/a.c"), vim.fn.fnamemodify(file, ":~") .. ": " .. why)
+	end
 end
 
 do
@@ -2263,6 +2488,33 @@ for _, case in ipairs({
 }) do
 	check(("find %s:%d"):format(case[1], case[2]), source.find(mapped, case[1], case[2]) or false, case[3])
 end
+-- File 0 names the directory the compiler ran in. Meson runs it in the build directory.
+local relative = write("ninja/src/a.c", "int a;")
+write("ninja/src/a.h", "")
+vim.fn.mkdir(tmp .. "/ninja/build")
+vim.uv.fs_symlink(tmp .. "/ninja", tmp .. "/ninja-link")
+vim.api.nvim_buf_set_lines(mapped, 0, -1, false, {
+	('\t.file\t0 "%s/ninja/build" "../src/a.c"'):format(tmp),
+	'\t.file\t1 "../src/a.c"',
+	'\t.file\t2 "../src" "a.h"',
+	"\t.loc\t1 3 1",
+	"\tnop",
+	"\t.loc\t2 4 1",
+	"\tnop",
+})
+check("relative to file 0", source.find(mapped, relative, 3), 5)
+check("relative directory", source.locate(mapped, 7).path, tmp .. "/ninja/src/a.h")
+check("another path to the same file", source.find(mapped, tmp .. "/ninja-link/src/a.c", 3), 5)
+-- With a prefix map file 0 is relative itself, and with another one it is a directory that does not exist.
+local start = vim.fn.getcwd()
+vim.cmd("cd " .. tmp .. "/ninja")
+for _, base in ipairs({ "./build", "/missing/build" }) do
+	vim.api.nvim_buf_set_lines(mapped, 0, 1, false, { ('\t.file\t0 "%s" "a.c"'):format(base) })
+	vim.b[mapped].uops_source = relative
+	check("relative paths with file 0 in " .. base, source.locate(mapped, 5).path, relative)
+	vim.b[mapped].uops_source = nil
+end
+vim.cmd("cd " .. start)
 
 local building = "uops: building…"
 vim.cmd("filetype on")
@@ -2277,15 +2529,20 @@ local function assemble(path, lnum, args, cached)
 	vim.cmd("Uops asm " .. (args or ""))
 	vim.wait(60000, function()
 		return vim.startswith(vim.api.nvim_buf_get_name(0), build.dir)
-			or not (warned[#warned] or building):find("building")
+			or not vim.startswith(warned[#warned] or building, building)
 	end, 5)
+	-- A longer one makes Neovim wait for ENTER, and the build waits with it. A command to type stays whole.
+	for _, message in ipairs(warned) do
+		local fits = message:find(":Uops asm", 1, true) or vim.fn.strdisplaywidth(message) <= vim.v.echospace
+		check("fits the command line: " .. message, fits and true, true)
+	end
 	return table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n"), vim.api.nvim_buf_get_name(0)
 end
 -- How many compilers `action` starts.
 local function compilers(action)
 	local count, run = 0, vim.system
 	vim.system = function(cmd, ...)
-		count = count + ((cmd[1] == "rustc" or cmd[1] == "cc") and 1 or 0)
+		count = count + (vim.list_contains({ "rustc", "cc", "c++", "/bin/sh" }, cmd[1]) and 1 or 0)
 		return run(cmd, ...)
 	end
 	action()
@@ -2306,6 +2563,59 @@ local function landed(label, path, lnum)
 	check(label .. " filetype", vim.bo.filetype, "asm")
 	check(label .. " remembers the source file", vim.b.uops_source, path)
 	check(label .. " has no debug sections", vim.fn.search([[\.section\s\+"\?\.debug_]], "nw"), 0)
+end
+
+-- Types `:Uops asm` for each case: a label, a file, a line and the keys that change it. Only a terminal shows whether
+-- Neovim waits for ENTER. Two messages of one command make it wait as well. While it waits it answers nothing but
+-- `nvim_get_mode` and `nvim_input`, so the child writes down what it opens. Returns what the terminal showed.
+local function typed_in_terminal(cases)
+	local socket, shown = vim.fn.tempname(), ""
+	local opened = socket .. "-opened"
+	local terminal = vim.fn.jobstart({
+		vim.v.progpath,
+		"--clean",
+		"-n",
+		"--cmd",
+		"set rtp^=" .. vim.fn.getcwd(),
+		"-c",
+		("lua require('uops').setup({ uarch = {} }) require('uops.build').dir = '%s-out'"):format(socket),
+		"-c",
+		("autocmd BufWinEnter *.s call writefile([expand('<afile>')], '%s', 'a')"):format(opened),
+		"-c",
+		("autocmd VimEnter * call serverstart('%s')"):format(socket),
+	}, {
+		pty = true,
+		width = 80,
+		height = 24,
+		on_stdout = function(_, data)
+			shown = shown .. table.concat(data, "\n")
+		end,
+	})
+	vim.wait(5000, function()
+		return vim.uv.fs_stat(socket) ~= nil
+	end, 20)
+	local terminal_nvim = vim.fn.sockconnect("pipe", socket, { rpc = true })
+	local function waits()
+		return vim.startswith(vim.rpcrequest(terminal_nvim, "nvim_get_mode").mode, "r")
+	end
+	for i, case in ipairs(cases) do
+		local keys = (":hide edit %s<CR>%s%dG"):format(case[2], case[4] or "", case[3])
+		vim.rpcrequest(terminal_nvim, "nvim_input", keys)
+		-- As typed, not in one go, which hides the prompt.
+		vim.wait(200)
+		vim.rpcrequest(terminal_nvim, "nvim_input", (":Uops asm %s<CR>"):format(case.args or ""))
+		vim.wait(20000, function()
+			return vim.fn.filereadable(opened) == 1 and #vim.fn.readfile(opened) == i or waits()
+		end, 20)
+		local prompt = vim.wait(case.prompt and 5000 or 100, waits, 20)
+		local count = vim.fn.filereadable(opened) == 1 and #vim.fn.readfile(opened) or 0
+		check(case[1] .. " opens by itself", count, i)
+		check(case[1] .. " prompt", prompt, case.prompt or false)
+		vim.rpcrequest(terminal_nvim, "nvim_input", "<Esc>")
+		vim.wait(100)
+	end
+	vim.fn.jobstop(terminal)
+	return shown
 end
 
 if vim.fn.executable("rustc") == 0 then
@@ -2357,7 +2667,7 @@ pub fn after<T: Copy>(t: T) -> T {
 	local nine = assemble(parts, 16)
 	landed("a file without main", parts, 16)
 	check("a line with code gives no message", #warned, 1)
-	local unused = " (unused or inlined code needs :Uops asm -C link-dead-code; generic code needs a caller)"
+	local unused = " (unused or inlined, try :Uops asm -C link-dead-code; generic code needs a caller)"
 	for lnum, want in pairs({
 		[2] = ", showing line N" .. unused,
 		[4] = "",
@@ -2370,18 +2680,10 @@ pub fn after<T: Copy>(t: T) -> T {
 	}) do
 		assemble(parts, lnum, nil, true)
 		local told = (warned[1] or ""):gsub("showing line %d+", "showing line N")
-		check(
-			"message on line " .. lnum,
-			told,
-			want == "" and "" or "uops: no instruction maps to line " .. lnum .. want
-		)
+		check("message on line " .. lnum, told, want == "" and "" or "uops: no code for line " .. lnum .. want)
 	end
 	assemble(parts, 31, "-C link-dead-code", true)
-	check(
-		"the message does not repeat the words",
-		warned[2],
-		"uops: no instruction maps to line 31 (generic code needs a caller)"
-	)
+	check("the message does not repeat the words", warned[2], "uops: no code for line 31 (generic code needs a caller)")
 
 	local spawn, active = vim.system, nil
 	if vim.fn.executable("rustup") == 1 then
@@ -2488,9 +2790,16 @@ else
 	check("a changed header is compiled", compilers(function()
 		same = assemble(user, 3, nil, true)
 	end) .. tostring(same ~= three), "1true")
-	local odd = write('a b%/jos\\é"/naïve 100%#.c', "int f(int a) {\n\treturn a * 3;\n}")
+	local odd = write('a b%/jos\\é"/naïve $100%#.c', "int f(int a) {\n\treturn a * 3;\n}")
 	assemble(odd, 2)
 	landed("cc odd path", odd, 2)
+	check(
+		"an unchanged file with an odd path is not compiled",
+		compilers(function()
+			assemble(odd, 2, nil, true)
+		end),
+		0
+	)
 	assemble(odd, 1)
 	check("cc opening line", warned[#warned], building)
 	assemble(odd, 1, "-g0")
@@ -2569,6 +2878,360 @@ else
 		assemble(whole, 3, nil, true) ~= mangled,
 		vim.fn.executable("rustfilt") == 1
 	)
+end
+
+if vim.fn.executable("cc") == 0 or vim.fn.executable("c++") == 0 then
+	skip("compile_commands.json")
+else
+	-- As Meson writes it: relative paths, from a build directory.
+	local main = write("ninja/src/main.c", '#include "k.h"\nint f(int a) {\n\treturn a * K + twice(a) + R;\n}')
+	local header = write("ninja/inc/k.h", "#define K 3\nstatic inline int twice(int a) {\n\treturn a * a;\n}\n// end")
+	local function configure(flags)
+		local cmd = "cc -I../inc @flags.rsp -fdiagnostics-color=always "
+			.. flags
+			.. " -MD -MF m.d -o m.o -c ../src/main.c"
+		local entry = { directory = "build", file = "../src/main.c", command = cmd }
+		write("ninja/compile_commands.json", vim.json.encode({ entry }))
+	end
+	write("ninja/build/flags.rsp", "-DR=1")
+	configure("-O2")
+	local first = assemble(main, 3)
+	landed("compile_commands.json", main, 3)
+	local function rebuilt(label, count)
+		local text
+		check(label, compilers(function()
+			text = assemble(main, 3, nil, true)
+		end) .. tostring(text ~= first), count .. tostring(count == 1))
+		first = text
+	end
+	rebuilt("nothing changed", 0)
+	write("ninja/inc/k.h", "#define K 5\nstatic inline int twice(int a) {\n\treturn a * a;\n}\n// end")
+	rebuilt("a changed header from -I", 1)
+	write("ninja/build/flags.rsp", "-DR=77")
+	rebuilt("a changed response file", 1)
+	configure("-O0")
+	rebuilt("other flags", 1)
+	configure("-O0")
+	rebuilt("the same flags again", 0)
+	local text = assemble(header, 3)
+	landed("a header", header, 3)
+	check(
+		"a header says what is built",
+		vim.startswith(warned[1], building .. " from src/main.c for this header, in "),
+		true
+	)
+	check("and where the flags are from", vim.endswith(warned[1], "/ninja"), true)
+	local built = "built from src/main.c, the source file closest to this header"
+	assemble(header, 3, nil, true)
+	check("so does an unchanged one", table.concat(warned, "\n"), "uops: " .. built)
+	assemble(header, 5)
+	local nowhere = "uops: no code for line 5 (built from src/main.c)"
+	check("a header line without code", warned[#warned], nowhere)
+	assemble(header, 5, nil, true)
+	check("an unchanged one says it once", table.concat(warned, "\n"), nowhere)
+	vim.cmd("silent only | hide edit " .. header)
+	vim.api.nvim_buf_set_lines(0, -1, -1, false, { "// unsaved" })
+	vim.api.nvim_win_set_cursor(0, { 3, 0 })
+	warned = {}
+	-- Without the redraw two messages of one command make Neovim wait for ENTER.
+	rawset(vim.cmd, "redraw", function()
+		warned[#warned + 1] = "redraw"
+	end)
+	vim.cmd("Uops asm")
+	rawset(vim.cmd, "redraw", nil)
+	check(
+		"and with unsaved changes",
+		table.concat(warned, "\n"),
+		"redraw\nuops: " .. built .. "\nredraw\nuops: this is the file on disk, without your unsaved changes"
+	)
+	configure("-O1")
+	vim.cmd("silent hide buffer " .. vim.fn.bufnr(header))
+	warned = {}
+	vim.cmd("Uops asm")
+	local named = #warned == 2 and vim.startswith(warned[1], building .. " from src/main.c for this header, in ")
+	check("unsaved changes do not hide where the flags are from", named, true)
+	vim.wait(5000, function()
+		return vim.startswith(vim.api.nvim_buf_get_name(0), build.dir)
+	end, 5)
+	vim.cmd("silent hide buffer " .. vim.fn.bufnr(header) .. " | edit!")
+	check("a header is built in its source file", text:find("\nf:", 1, true) ~= nil, true)
+
+	-- A path longer than the command line, a file without an entry, and flags that another user could have written.
+	local deep = ("deep/%s/src/"):format(("directory"):rep(12))
+	local listed = write(deep .. "listed.c", "int f(int a) {\n\treturn a * 3;\n}")
+	local unlisted = write(deep .. "unlisted.c", "int g(int a) {\n\treturn a * 5;\n}")
+	local base = vim.fs.dirname(vim.fs.dirname(listed))
+	local entry = { directory = base, file = "src/listed.c", command = "cc -O1 -c src/listed.c" }
+	write(base:sub(#tmp + 2) .. "/compile_commands.json", vim.json.encode({ entry }))
+	assemble(listed, 2)
+	landed("a long path", listed, 2)
+	check(
+		"a long path is cut in the middle",
+		warned[1]:find("^uops: building… with the flags from .+….+$") ~= nil,
+		true
+	)
+	assemble(unlisted, 2)
+	landed("a long path without an entry", unlisted, 2)
+	check("its message names both", warned[1]:find("with the flags of src/listed.c in .+….+$") ~= nil, true)
+	assemble(unlisted, 2, nil, true)
+	local flags_of = "uops: built with the flags of src/listed.c, it has none of its own"
+	check("an unchanged one names the flags", warned[1], flags_of)
+	local inner = "far/" .. ("directory"):rep(12) .. "/a"
+	local file = write(inner .. ".c", '#include "a.h"\nint f(int a) {\n\treturn twice(a);\n}')
+	entry = { directory = tmp .. "/far", file = file, command = "cc -O1 -c " .. file }
+	write("far/compile_commands.json", vim.json.encode({ entry }))
+	local above = write(inner .. ".h", "static inline int twice(int a) {\n\treturn a * a;\n}")
+	assemble(above, 2)
+	assemble(above, 2, nil, true)
+	check(
+		"a long source file is cut, not the words",
+		warned[1]:find("^uops: built from .+….+, the source file closest to this header$") ~= nil,
+		true
+	)
+	local stat = vim.uv.fs_stat
+	vim.uv.fs_stat = function(path)
+		local found = stat(path)
+		if found and vim.fs.basename(path) == "compile_commands.json" then
+			found.uid = vim.uv.getuid() + 1
+		end
+		return found
+	end
+	assemble(listed, 2)
+	landed("another user's compile_commands.json", listed, 2)
+	local last = "^uops: ignored .+….+%.json: it belongs to another user$"
+	check("and it is reported", warned[#warned]:find(last) ~= nil, true)
+	assemble(write(deep .. "broken.c", "int f(int a) {"), 1)
+	check("and when the build fails", warned[2]:find(last) ~= nil, true)
+	vim.uv.fs_stat = stat
+	write(vim.fs.dirname(inner) .. "/compile_commands.json", "[\n<<<<<<< HEAD")
+	assemble(above, 2)
+	local wrong = "^uops: .+….+/compile_commands%.json: invalid token at byte 3$"
+	check("a broken one keeps its name and what is wrong", warned[1]:find(wrong) ~= nil, true)
+
+	typed_in_terminal({
+		{ "a build", listed, 2 },
+		{ "a command wider than the screen", listed, 2, args = "-DN=" .. ("1"):rep(100) },
+		{ "an unsaved file", listed, 2, "Go// x<Esc>" },
+		{ "an unsaved header", header, 5, "Go// x<Esc>" },
+		{ "an unchanged one", header, 5 },
+		{ "an unchanged one with code", header, 3 },
+	})
+
+	-- The compiler names both files relative to where it ran.
+	write("ninja/inc/k.h", "#define K oops\nstatic inline int twice(int a) {\n\treturn b;\n}")
+	assemble(main, 3)
+	check("a failed build", warned[#warned], "uops: cc failed (exit code 1)")
+	local places = {}
+	for _, item in ipairs(vim.fn.getqflist()) do
+		if item.valid == 1 and item.text:find("error", 1, true) then
+			local name = vim.fs.normalize(vim.fn.fnamemodify(vim.fn.bufname(item.bufnr), ":p"))
+			places[#places + 1] = name .. ":" .. item.lnum
+		end
+	end
+	local errors = table.concat(places, " ") .. " "
+	check("an error in the header", errors:find(header .. ":3 ", 1, true) ~= nil, true)
+	check(
+		"an error in the source file",
+		errors:find("main.c:3 ", 1, true) ~= nil or errors:find("k.h:1 ", 1, true) ~= nil,
+		true
+	)
+	vim.cmd.cclose()
+
+	local plus = write(
+		"ninja-less/a.cpp",
+		"template <class T> T f(T a) {\n\treturn a * 3;\n}\nint g(int a) {\n\treturn f(a);\n}"
+	)
+	assemble(plus, 2)
+	landed("C++", plus, 2)
+	local lines = demangle.lines
+	demangle.lines = nil
+	assemble(c, 4)
+	demangle.lines = lines
+	landed("C without a look at its names", c, 4)
+
+	local shapes = write(
+		"shapes.cpp",
+		[[
+struct V {
+	int x;
+	__attribute__((noinline)) V operator+(const V &o) const {
+		return {x * o.x};
+	}
+};
+template <class T> __attribute__((noinline)) T thrice(T a) {
+	return a * 3;
+}
+int g(int a, V *v) {
+	auto f = [](int b) __attribute__((noinline)) {
+		return b / 7;
+	};
+	return thrice(a) + f(a) + (*v + v[1]).x;
+}]]
+	)
+	uops.setup({ demangle = false })
+	local mangled = assemble(shapes, 8)
+	landed("mangled C++", shapes, 8)
+	check("mangled C++ names", mangled:find("\n_Z6thriceIiET_S0_:") ~= nil and not mangled:find("thrice<"), true)
+	uops.setup({ demangle = true })
+	if vim.fn.executable("c++filt") == 0 and vim.fn.executable("llvm-cxxfilt") == 0 then
+		skip("c++filt")
+	else
+		local readable = assemble(shapes, 8, nil, true)
+		for lnum, name in pairs({
+			[8] = "int thrice<int>(int)",
+			[4] = "V::operator+(V const&) const",
+			[12] = "::operator()(",
+		}) do
+			assemble(shapes, lnum, nil, true)
+			landed("C++ line " .. lnum, shapes, lnum)
+			local at = tree.at(0, vim.fn.line(".")) or {}
+			check("C++ line " .. lnum .. " is in " .. name, tostring(at.name):find(name, 1, true) ~= nil, true)
+		end
+		vim.fn.search([[^\s\+\(call\|bl\).*thrice<int>]], "w")
+		uops.definition()
+		check("definition of a template", vim.fn.getline("."), "int thrice<int>(int):")
+
+		local text, runs
+		local function again()
+			runs = compilers(function()
+				text = assemble(shapes, 8, nil, true)
+			end)
+			return runs
+		end
+		uops.setup({ demangle = false })
+		check("back to mangled C++ names", again() .. tostring(text == mangled), "0true")
+		uops.setup({ demangle = true })
+		check("back to readable C++ names", again() .. tostring(text == readable), "0true")
+		local spawn = vim.system
+		vim.system = function(cmd, ...)
+			local filter = cmd[4] == "c++filt" or cmd[4] == "llvm-cxxfilt"
+			return spawn(filter and { "sh", "-c", "exit 3" } or cmd, ...)
+		end
+		local notify, level = vim.notify, nil
+		vim.notify = function(text, at)
+			level = at
+			notify(text, at)
+		end
+		check("a C++ demangler that fails leaves the names", assemble(shapes, 8), mangled)
+		vim.notify = notify
+		check("that is an error", level, vim.log.levels.ERROR)
+		check("and is reported", warned[#warned]:find("filt failed (exit code 3)", 1, true) ~= nil, true)
+		vim.system = spawn
+		check("then the names are tried again", again() .. tostring(text == readable), "1true")
+	end
+	-- The name alone says C or C++, depending on the version of Neovim. The buffer knows better.
+	local headers = {
+		c = write("typed/c.h", "int f(int class) {\n\treturn class * 3;\n}\n// vim: ft=c"),
+		cpp = write(
+			"typed/cpp.h",
+			"template <class T> T f(T a) { return a; }\nint g(int a) { return f(a); }\n// vim: ft=cpp"
+		),
+	}
+	for ft, file in pairs(headers) do
+		assemble(file, 2)
+		landed("a header of a " .. ft .. " buffer", file, 2)
+		vim.env[ft == "c" and "CC" or "CXX"] = "/missing/" .. ft
+		assemble(file, 2)
+		check("the compiler for " .. ft, table.concat(warned, "\n"), "uops: /missing/" .. ft .. " not found")
+		vim.env[ft == "c" and "CC" or "CXX"] = nil
+	end
+	vim.cmd("silent only | hide edit " .. c)
+	check(
+		"a C++ file is source code, not a compiled file",
+		compilers(function()
+			vim.cmd("Uops asm " .. plus)
+		end),
+		1
+	)
+	vim.wait(60000, function()
+		return warned[#warned] ~= building
+	end, 5)
+
+	for text, want in pairs({
+		["static int f(int a) { return a; }"] = "the file has no code",
+		["#define ONLY 1"] = "the file has no code",
+	}) do
+		assemble(write("nothing.c", text), 1)
+		check("no code in " .. text, warned[#warned]:find(want, 1, true) ~= nil, true)
+	end
+	assemble(c, 4, "-g0")
+	check("no line tables", warned[#warned], "uops: no code for line 4 (built without line tables)")
+	assemble(c, 4, "@" .. write("words.rsp", "-DN=1"))
+	landed("a response file after asm", c, 4)
+	assemble(c, 4, "-flto")
+	landed("link-time optimisation", c, 4)
+
+	vim.cmd("silent only | hide edit " .. tmp .. "/unsaved.c")
+	warned = {}
+	vim.cmd("Uops asm")
+	check("a file that is not on disk", table.concat(warned, "\n"), "uops: save the file first, it is not on disk yet")
+
+	-- The compiler has read the file, and it is saved again before the build ends.
+	vim.env.CC = "/bin/sh " .. write("slow.sh", 'cc "$@"\nfor last; do :; done\necho "// saved" >> "$last"')
+	local racing = write("racing.c", "int f(int a) {\n\treturn a * 3;\n}")
+	assemble(racing, 2)
+	landed("$CC with several words", racing, 2)
+	vim.env.CC = "/bin/sh " .. write("quick.sh", 'exec cc "$@"')
+	local function runs()
+		local count, run = 0, vim.system
+		vim.system = function(...)
+			count = count + 1
+			return run(...)
+		end
+		assemble(racing, 2, nil, true)
+		vim.system = run
+		return count
+	end
+	check("another $CC is another build", runs(), 1)
+	check("the same $CC is not", runs(), 0)
+	vim.env.CC = "/bin/sh " .. tmp .. "/slow.sh"
+	check("back to the first $CC", runs(), 1)
+	check("a file saved during the build is built again", runs(), 1)
+	vim.env.CC = nil
+	assemble(racing, 2)
+	check("nothing changed for a lone file", runs(), 0)
+	-- The compiler behind a wrapper: another one in $PATH, then the same link to another one.
+	local path, first, second = vim.env.PATH, tmp .. "/first", tmp .. "/second"
+	for dir, tool in pairs({ [first] = "cc", [second] = "false" }) do
+		vim.fn.mkdir(dir)
+		vim.uv.fs_symlink(vim.fn.exepath(tool), dir .. "/mycc")
+	end
+	vim.env.CC, vim.env.PATH = "env mycc", first .. ":" .. path
+	check("a compiler behind a wrapper", runs() .. runs(), "10")
+	vim.env.PATH = second .. ":" .. path
+	check("another one in $PATH is another build", runs(), 1)
+	vim.env.PATH = first .. ":" .. path
+	check("the first one again", runs(), 0)
+	vim.uv.fs_rename(second .. "/mycc", first .. "/mycc")
+	check("a link to another one is another build", runs(), 1)
+	vim.cmd.cclose()
+	vim.env.CC, vim.env.PATH = nil, path
+	-- The compiler does not see them, because some values break it.
+	local variables =
+		"CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH GCC_EXEC_PREFIX COMPILER_PATH SDKROOT CCC_OVERRIDE_OPTIONS"
+	vim.env.CC = "/bin/sh " .. write("unset.sh", "unset " .. variables .. '\nexec cc "$@"')
+	runs()
+	for name in variables:gmatch("%S+") do
+		vim.env[name] = tmp
+		check("another $" .. name .. " is another build", runs(), 1)
+		vim.env[name] = nil
+		check("no $" .. name .. " again", runs(), 0)
+	end
+	-- What gcc prints when it does not find the profile.
+	vim.env.CC = "/bin/sh " .. write("pgo.sh", 'echo "a.c:3:1: warning: [-Wmissing-profile]" >&2\nexec cc "$@"')
+	check("without a profile", runs(), 1)
+	local profile = "uops: gcc did not find the profile, this code is built without it"
+	check("it says so", warned[#warned], profile)
+	check("without a profile again", runs() .. tostring(warned[#warned]), "1" .. profile)
+	vim.env.CC = nil
+	local before = vim.fn.getcwd()
+	vim.cmd("cd " .. tmp)
+	check("another directory is another build", runs(), 1)
+	vim.cmd("cd " .. before)
+	vim.env.CC = "/missing/cc -O1"
+	assemble(racing, 2)
+	check("a compiler that is not there", table.concat(warned, "\n"), "uops: /missing/cc not found")
+	vim.env.CC = nil
 end
 
 if vim.fn.executable("cargo") == 0 then
@@ -2671,6 +3334,7 @@ else
 		warned[2],
 		"uops: building… with rustc alone, which takes no cargo options"
 	)
+	typed_in_terminal({ { "a file built with rustc alone", script, 2 } })
 
 	-- Every command fails, and only the words matter.
 	local commands = {}
@@ -2696,7 +3360,7 @@ else
 	landed("example", example, 4)
 	assemble(example, 4, "--bin uops-test")
 	-- Its assembly was deleted above, so the plugin does not know what cargo read.
-	check("wrong target", warned[2], "uops: no instruction maps to line 4")
+	check("wrong target", warned[2], "uops: no code for line 4")
 
 	write("crate/src/main.rs", "fn main() {\n    nope();\n}")
 	assemble(crate, 2)
@@ -2738,40 +3402,38 @@ else
 	check(
 		"generic code names the other targets",
 		warned[#warned],
-		"uops: no instruction maps to line 6 (unused or inlined code needs :Uops asm -- -C link-dead-code;"
-			.. " generic code needs a caller, maybe in :Uops asm --bin multi, :Uops asm --bin other,"
-			.. " :Uops asm -p user --bin user)"
+		"uops: no code for line 6 (unused or inlined, try :Uops asm -- -C link-dead-code;"
+			.. " generic, maybe :Uops asm --bin multi or --bin other or -p user --bin user)"
 	)
+	local shown = typed_in_terminal({ { "a message wider than the screen", lib, 6, prompt = true } })
+	local folded, told = shown:find("insns", 1, true), shown:find("no code for line 6", 1, true)
+	check("the assembly is on the screen before it", folded and told and folded < told, true)
 	assemble(lib, 6, "--release -- -C opt-level=1")
 	check(
 		"the message keeps the words",
-		warned[2]:match("needs (.-);"),
+		warned[2]:match("inlined, try (.-);"),
 		":Uops asm --release -- -C opt-level=1 -C link-dead-code"
 	)
 	assemble(lib, 11)
-	check("a unit test", warned[2], "uops: no instruction maps to line 11 (test code needs :Uops asm --profile bench)")
+	check("a unit test", warned[2], "uops: no code for line 11 (test code needs :Uops asm --profile bench)")
 	assemble(lib, 11, "--profile bench")
 	landed("a unit test as the message says", lib, 11)
 	assemble(lib, 11, "--release")
 	check(
 		"a unit test with a profile",
 		warned[2],
-		"uops: no instruction maps to line 11 (test code needs --profile bench and no other profile)"
+		"uops: no code for line 11 (test code needs :Uops asm --profile bench, no other profile)"
 	)
 
 	assemble(outside, 4)
 	landed("a module outside src", outside, 4)
 	-- Its name goes through `..` in what cargo read.
 	assemble(outside, 8)
-	check("a module outside src is known", warned[2]:match("%((.-) needs"), "unused or inlined code")
+	check("a module outside src is known", warned[2]:match("%((.-),"), "unused or inlined")
 
 	local parse = write("multi/src/bin/tool/parse.rs", "pub fn parse(n: usize) -> usize {\n    n ^ 77\n}")
 	assemble(parse, 2)
-	check(
-		"a file that no target has",
-		warned[2],
-		"uops: no instruction maps to line 2 (parse.rs is not a file of this target)"
-	)
+	check("a file that no target has", warned[2], "uops: no code for line 2 (parse.rs is not a file of this target)")
 	write(
 		"multi/src/bin/tool/main.rs",
 		'mod parse;\nfn main() {\n    println!("{}", parse::parse(std::env::args().count()));\n}'
@@ -2789,15 +3451,11 @@ else
 	landed("a package that uses the library", lib, 6)
 	check("another package is compiled once", count, vim.fn.executable("rustfilt") == 1 and 2 or 1)
 	assemble(main, 4, "--bin other")
-	check(
-		"a named target is built",
-		warned[2],
-		"uops: no instruction maps to line 4 (main.rs is not a file of this target)"
-	)
+	check("a named target is built", warned[2], "uops: no code for line 4 (main.rs is not a file of this target)")
 	-- Without a linker's output the plugin does not find what cargo wrote, and has it compiled once more.
 	for _, args in ipairs({ "", "-- -C linker=true" }) do
 		assemble(user, 7, args)
-		check("a member's file " .. args, warned[2]:match("%((.-) needs"), "unused or inlined code")
+		check("a member's file " .. args, warned[2]:match("%((.-),"), "unused or inlined")
 	end
 	count = 0
 	vim.system = function(cmd, ...)
@@ -2921,13 +3579,11 @@ int main(int n, char **v) {
 	)
 	for args, want in pairs({
 		[{ binary, "nope" }] = "uops: no function named nope in my tool",
-		[{ code:gsub("c$", "txt") }] = "uops: '"
-			.. tmp
-			.. "/tool.txt': The file was not recognized as a valid object file",
+		[{ code:gsub("c$", "txt") }] = "The file was not recognized",
 	}) do
 		write("tool.txt", "text")
 		check("failure stays " .. want, disassemble(args[1], args[2]), c)
-		check(want, warned[2], want)
+		check(want, warned[2]:find(want, 1, true) ~= nil, true)
 		check("one line " .. want, #warned .. #vim.api.nvim_list_wins(), "21")
 	end
 
@@ -2940,19 +3596,19 @@ int main(int n, char **v) {
 	build.limit = 1000
 	compile()
 	check("too large opens nothing", disassemble(binary), c)
-	check("too large", warned[2]:find("^uops: the disassembly of my tool is over .* name the functions") ~= nil, true)
+	local instead = "uops: over 0 MB of assembly, name functions: :Uops asm %s NAME"
+	check("too large", warned[2], instead:format((binary:gsub(" ", "\\ "))))
+	local long = vim.fs.joinpath(tmp, "a-tool-with-a-long-name")
+	vim.uv.fs_symlink(binary, long)
+	disassemble(long)
+	check("a command to type is not cut", warned[2], instead:format(long))
 	check("too large leaves no file", #vim.fn.glob(build.dir .. "/*.part", false, true), 0)
 	check("a function of a large binary", vim.startswith(disassemble(binary, "one"), build.dir), true)
 	vim.system = function(_, ...)
 		return spawn({ "yes" }, ...)
 	end
 	disassemble(binary)
-	check("a disassembler that never ends is stopped", (warned[2] or ""):find("is over", 1, true) ~= nil, true)
-	check(
-		"the message has the path as typed",
-		vim.endswith(warned[2] or "", ":Uops asm " .. binary:gsub(" ", "\\ ") .. " NAME"),
-		true
-	)
+	check("a disassembler that never ends is stopped", (warned[2] or ""):find("over 0 MB", 1, true) ~= nil, true)
 	build.limit = limit
 
 	-- The disassembler's output arrives in pieces, here cut after a `lock` and in the middle of a line.
@@ -3021,26 +3677,64 @@ check("killed compiler opens nothing", vim.api.nvim_buf_get_name(0), c)
 local rust_script = ([[printf '\t.file 1 "%s"\n_ZN4demo4main17h926b88e422323937E:\n\t.loc 1 4 1\n\tnop\n' > "$2"]]):format(
 	loose
 )
-script = rust_script
-local env_path = vim.env.PATH
-vim.env.PATH = "/missing"
-local seen = {}
-for _ = 1, 2 do
-	local text = assemble(loose, 4)
-	check("without rustfilt the names stay", text:find("_ZN4demo4main17h926b88e422323937E:", 1, true) ~= nil, true)
-	vim.list_extend(seen, warned)
+local cpp = write("names.cpp", "\n\n\nvoid g();")
+local any_cpp = vim.fn.executable("c++filt") == 1 or vim.fn.executable("llvm-cxxfilt") == 1
+local executable = vim.fn.executable
+vim.fn.executable = function()
+	return 0
 end
-local missing = "uops: rustfilt not found, Rust names stay mangled (cargo install rustfilt)"
-local notices = vim.tbl_filter(function(text)
-	return text == missing
-end, seen)
-vim.cmd("Uops demangle")
-check("demangle without rustfilt", warned[#warned], missing)
-vim.env.PATH = env_path
--- On a machine with rustc but without rustfilt, an earlier test has shown the message already.
-local fresh = vim.fn.executable("rustfilt") == 1 or vim.fn.executable("rustc") == 0
-check("missing rustfilt is reported once", #notices, fresh and 1 or 0)
-check("a C file is not demangled", assemble(c, 4):find("_ZN4demo", 1, true) ~= nil, true)
+check("the demanglers that are not there", table.concat(demangle.absent(), " "), "rustfilt c++filt llvm-cxxfilt")
+vim.fn.executable = executable
+for _, case in ipairs({
+	{
+		loose,
+		"_ZN4demo4main17h926b88e422323937E:",
+		"uops: no rustfilt, Rust names stay mangled (cargo install rustfilt)",
+		vim.fn.executable("rustfilt") == 1,
+		vim.fn.executable("rustc") == 1,
+	},
+	{
+		cpp,
+		"_Z1gv:",
+		"uops: no c++filt, C++ names stay mangled (install binutils or LLVM)",
+		any_cpp,
+		vim.fn.executable("cc") == 1 and vim.fn.executable("c++") == 1,
+	},
+}) do
+	local path, name, missing, installed, tested = unpack(case)
+	script = ([[printf '\t.file 1 "%s"\n%s\n\t.loc 1 4 1\n\tnop\n' > "$2"; echo "x: %s" > "$2.d"]]):format(
+		path,
+		name,
+		path
+	)
+	vim.fn.executable = function(tool)
+		return tool:find(path == loose and "^rustfilt$" or "^[cl].*filt$") and 0 or executable(tool)
+	end
+	local seen = {}
+	local function mangled(args)
+		return compilers(function()
+			local text = assemble(path, 4, args, true)
+			check("without a demangler the names stay", text:find(name, 1, true) ~= nil, true)
+			vim.list_extend(seen, warned)
+		end)
+	end
+	check("a demangler that is not there is no reason to build again " .. name, mangled() .. mangled(), "10")
+	mangled("-DN=2")
+	-- On a machine with the compiler but without the demangler, an earlier test has shown the message already.
+	local told = vim.iter(seen):fold(0, function(count, text)
+		return count + (text == missing and 1 or 0)
+	end)
+	check("it is reported once " .. name, told, (installed or not tested) and 1 or 0)
+	if path == loose then
+		vim.cmd("Uops demangle")
+		check("demangle without rustfilt", warned[#warned], missing)
+	end
+	vim.fn.executable = executable
+	check("installing it replaces them " .. name, assemble(path, 4, nil, true):find(name, 1, true) == nil, installed)
+end
+script = rust_script
+local readable = assemble(c, 4):find("\ndemo::main:", 1, true) ~= nil
+check("names in the output of a C file", readable, vim.fn.executable("rustfilt") == 1)
 
 if vim.fn.executable("rustfilt") == 1 then
 	local spawn, limit, calls = vim.system, demangle.timeout, 0
@@ -3196,32 +3890,10 @@ local function type_during(action)
 end
 child("vim.opt.rtp:prepend(...)", vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h:h"))
 child("require('uops.build').dir = ...; require('uops').setup({ uarch = {} })", build.dir)
-if vim.fn.executable("cargo") == 1 then
-	-- A message that is wider than the screen holds the result back until Enter is typed.
-	vim.iter(vim.fn.glob(build.dir .. "/build-*.from", true, true)):each(vim.fs.rm)
-	vim.rpcrequest(typing, "nvim_ui_attach", 80, 24, {})
-	child(
-		[[
-		vim.api.nvim_create_autocmd("BufWinEnter", { pattern = "*.s", callback = function()
-			vim.rpcnotify(1, "nvim_set_var", "result_opened", true)
-		end })
-		vim.cmd("silent edit " .. ... .. " | Uops asm")]],
-		vim.fs.joinpath(tmp, "dynamic/build.rs")
-	)
-	-- Only this request gets an answer while a prompt waits.
-	local mode
-	vim.wait(20000, function()
-		mode = vim.rpcrequest(typing, "nvim_get_mode").mode
-		return mode == "r" or vim.g.result_opened
-	end, 5)
-	check("no message holds the result back", mode, "n")
-	vim.rpcrequest(typing, "nvim_input", "<CR>")
-	vim.rpcrequest(typing, "nvim_ui_detach")
-end
 local during, typed = type_during(emit)
 check("typing goes on", during, "i1" .. c)
 check("typed text", typed, "hello there")
-check("then the output opens", child("return vim.api.nvim_buf_get_name(0)"), build.output(c, {}))
+check("then the output opens", vim.startswith(child("return vim.api.nvim_buf_get_name(0)"), build.dir .. "/sum-"), true)
 during, typed = type_during("exit 1")
 check("typing goes on after a failure", during, "i1" .. c)
 check("typed text after a failure", typed, "hello there")
@@ -4175,7 +4847,10 @@ for _, bad in ipairs({ "cat", {} }) do
 	has("health " .. vim.inspect(bad), table.concat(reported, "\n"), "error `ai_command` must be false or a list")
 end
 use(false)
+vim.env.CXX = "/missing/c++ -O1"
 require("uops.health").check()
+vim.env.CXX = nil
+has("health $CXX", table.concat(reported, "\n"), "warn /missing/c++ not found: `:Uops asm` cannot build C++ files")
 has("health clipboard", table.concat(reported, "\n"), "info `ai_command` is false")
 local search_path = vim.env.PATH
 vim.env.PATH, reported = "/missing", {}
