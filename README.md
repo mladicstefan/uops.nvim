@@ -1,9 +1,20 @@
 # uops.nvim
 
-uops.nvim extends Neovim's hover for x86 assembly. The hover is `vim.lsp.buf.hover()`, bound to
-`K` by default. On an instruction line it now also shows what that instruction costs on your CPU:
-latency, throughput, micro-op count and port usage from [uops.info](https://uops.info). The
-definition from your language server follows below.
+uops.nvim is a Neovim plugin for reading assembly. It builds the assembly of the Rust or C file
+you are editing, or disassembles a compiled file, and opens the result folded to one line per
+function. On an instruction line the hover, `vim.lsp.buf.hover()` on `K`, also shows what that
+instruction costs on your CPU: latency, throughput, micro-op count and port usage from
+[uops.info](https://uops.info). The definition from your language server follows below.
+
+```
+:Uops asm                      build the current Rust or C file and open its assembly
+:Uops asm target/release/app   disassemble a compiled file
+K                              timings and definition of the instruction under the cursor
+:Uops definition               jump to the function or label a call or branch names
+:Uops ai                       send the function under the cursor to an AI command
+```
+
+The hover on a `movl` line:
 
 ```
 `movl` → `MOV_89 (R32, R32)` BASE
@@ -145,7 +156,7 @@ ZEN4 ZEN5`.
 
 | Command | Action |
 |---------|--------|
-| `:Uops` | Show the hover for the current line. |
+| `:Uops`, `:Uops hover` | Show the hover for the current line. |
 | `:Uops inline` | Toggle inline timings in the current buffer. |
 | `:Uops source` | Jump to the source line the current instruction was compiled from. |
 | `:Uops asm [args]` | Build the current Rust or C file to assembly and open it at the current line. |
