@@ -175,11 +175,12 @@ own mappings.
 
 ## Assembly from source
 
-`:Uops asm` in a Rust or C file compiles that file in the background. It opens the assembly in
-the same window and puts the cursor on the first instruction that came from the line you were on.
-A line that produced no code goes to the next one that did. Ctrl-O returns to the source. The
-file on disk is what gets built, so save first. Compiler errors go to the quickfix list. If you
-are typing when the build ends, the result opens once you are back in normal mode.
+`:Uops asm` in a Rust or C file compiles that file in the background. It opens the assembly in the
+same window and puts the cursor on the first instruction that came from the line you were on. A line
+that produced no code goes to the next one that did, and a message says so when that code is outside
+the function you were in. Ctrl-O returns to the source. The file on disk is what gets built, so save
+first. Compiler errors go to the quickfix list. If you are typing when the build ends, the result
+opens once you are back in normal mode.
 
 | File | Command |
 |------|---------|
@@ -192,21 +193,36 @@ after it to rustc:
 
 ```
 :Uops asm --bin server
-:Uops asm -- -C target-cpu=native
+:Uops asm --profile dev
+:Uops asm +stable -- -C target-cpu=native
 ```
 
 Without a `Cargo.toml` every word goes straight to `rustc` or `cc`, so leave the `--` out:
-`:Uops asm -C target-cpu=native`.
+`:Uops asm -C target-cpu=native`. The plugin builds a lone Rust file in the 2021 edition, or in
+2024 when it has let chains, unless you type `--edition`. It builds a file without a `main`
+function as a library and keeps the functions that nothing calls.
 
 In a package with several targets, such as a library and binaries, `:Uops asm` builds the target
 the current file belongs to: `src/bin/server.rs` gives `--bin server`, and a file under
-`examples/`, `tests/` or `benches/` gives that example, test or benchmark. A module that the
-library and a binary could both own, such as `src/util.rs`, goes to the library. To build another
+`examples/`, `tests/` or `benches/` gives that example, test or benchmark. It turns on the
+features the target requires. A module such as `src/util.rs` goes to the target whose main file
+declares it with `mod util;`, and to the library when several targets do or none does. The plugin
+builds a file that is in no target, such as `build.rs`, on its own with `rustc`. To build another
 target, name it: `:Uops asm --lib`, `:Uops asm --bin NAME`, `--example NAME` or `--test NAME`.
 
-Generic and inlined code has no instructions in the library. It is compiled into the target that
-uses it. When the line you are on produced no code, the message names the other targets, and
-`:Uops asm --bin NAME` from the same line then opens the code as that binary uses it.
+Not every line of a library has instructions there:
+
+- Generic, inlined and very small functions are compiled into the target that uses them. The
+  message names the other targets and the workspace members that depend on the package.
+  `:Uops asm --bin NAME` or `:Uops asm -p PACKAGE --bin NAME` from the same line then opens the
+  code as that binary uses it.
+- `:Uops asm -- -C link-dead-code` keeps every function that is not generic, used or not.
+- Unit tests are compiled only for a test build. `:Uops asm --lib --profile bench` shows them
+  optimised, and `--profile test` as `cargo test` builds them.
+
+With `--target` a library needs only the standard library for that target. A binary also needs a
+linker for it. `:Uops asm --target aarch64-unknown-linux-gnu -- -C linker=true` skips the linking,
+but then every run compiles the crate again.
 
 With link-time optimisation, `lto` in the release profile, or with several codegen units, rustc
 writes several assembly files, and the plugin cannot show them as one. For a crate with
@@ -226,13 +242,16 @@ names that not even hashes tell apart, such as two functions called `g` in two b
 function, stay mangled. Without `rustfilt`, or when it fails, all names stay mangled.
 `:Uops demangle` does the same to a file you built some other way.
 
-`:Uops asm` keeps its output in `stdpath("cache")/uops-asm`, one file per source file, arguments
-and `demangle` setting. A second run without changes opens that file again and does not demangle
-it a second time. For a crate, cargo decides whether anything changed. A file without a
-`Cargo.toml` is compiled again only when it changed, or a file it pulls in with `mod` or
-`#include` did. A new compiler version alone does not rebuild such a file, so save the file to
-build it again. If you edited the opened assembly without saving, or ran `:Uops demangle` on it,
-your version stays and a message says so. `:e!` and another `:Uops asm` bring the build back.
+`:Uops asm` keeps its output in `stdpath("cache")/uops-asm`, one file per source file, arguments and
+`demangle` setting. A second run without changes opens that file again and does not demangle it a
+second time. For a crate, cargo decides whether anything changed. Cargo compares modification times,
+so it does not see a file of a dependency that you replaced with an older one, as `mv` and `rsync
+-a` can do. `touch` that file to build it again. A file without a `Cargo.toml` is compiled again
+only when it changed, or a file it pulls in with `mod` or `#include` did, or you changed the Rust
+toolchain. A new C compiler alone does not rebuild such a file, and neither does a changed
+environment variable that the code reads with `env!`, so save the file to build it again. If you
+edited the opened assembly without saving, or ran `:Uops demangle` on it, your version stays and a
+message says so. `:e!` and another `:Uops asm` bring the build back.
 
 Neovim takes some short `.s` files for VAX assembly and gives them the filetype `vmasm`. The
 plugin does not attach to those. `:Uops asm` corrects that for its own output. For files you open
