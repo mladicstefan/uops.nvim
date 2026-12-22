@@ -25,6 +25,8 @@ local function normalize(path)
 end
 
 local function files(buf)
+	-- Buffer 0 is whichever buffer is current, so it cannot be the key.
+	buf = buf ~= 0 and buf or vim.api.nvim_get_current_buf()
 	local tick = vim.api.nvim_buf_get_changedtick(buf)
 	local entry = cache[buf]
 	if not entry or entry.tick ~= tick then
