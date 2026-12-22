@@ -15,7 +15,7 @@ local ptr = {
 }
 -- shortcut: a prefix alone on a line, as in inline assembly, is not carried to the next line, until timings of such
 -- pairs matter
-local prefixes = {
+M.prefixes = {
 	lock = "LOCK",
 	rep = "REPE",
 	repe = "REPE",
@@ -155,6 +155,12 @@ end
 
 local blank = M.blank
 
+local operators = {}
+words = [[+ - * / % ^ & | ~ ! = < > , += -= *= /= %= ^= &= |= << >> <<= >>= == != <= >= <=> && || ++ -- ->* -> () [] ]]
+for name in words:gmatch("%S+") do
+	operators[name] = true
+end
+
 --- An operand as long as the given one, with `_` for the parts of a name that look like the syntax around it: quotes,
 --- operators, parameter lists, and the words behind them that tell `f() const` from `f()`. `<...>` and `{...}` stay.
 function M.plain(text)
@@ -163,17 +169,31 @@ function M.plain(text)
 			:gsub("'\\?%p'", blank)
 			:gsub("'lambda%d*'", blank)
 			:gsub('"[^"]*"', blank)
+			:gsub("%(anonymous namespace%)", blank)
+			-- The longest operator that a name can go on after: `operator<<char>` is `<` with `<char>`.
+			:gsub(
+				"operator(%p+)( ?)(<?)()",
+				function(run, space, bracket, at)
+					for size = 3, 1, -1 do
+						local left = run:sub(size + 1)
+						local ends = left == "" and (space ~= "" or not text:find("^%w", at)) or left:find("^[(<%[@]")
+						if operators[run:sub(1, size)] and ends then
+							space = left == "" and bracket == "<" and blank(space) or space
+							return blank("operator") .. blank(run:sub(1, size)) .. left .. space .. bracket
+						end
+					end
+				end
+			)
+			:gsub("operator [%a ]*%[%]", blank)
+			-- Conversions such as `operator int&()`.
+			:gsub("operator [^()]-[&*]%(%)", blank)
 			:gsub("%->", blank)
-			:gsub("operator%(%)", blank)
-			:gsub("operator[%a ]*%[%]", blank)
-			:gsub("operator[<>=,%%-]+", blank)
 			-- The crate hash in `core[ca6b92032f8209e6]::ptr`, and the ABI tag in `name[abi:cxx11]()`.
 			:gsub(
 				"%[%x+%]::",
 				blank
 			)
 			:gsub("%[abi:[%w_]+%]", blank)
-			:gsub("%(anonymous namespace%)", blank)
 			:gsub("[%w_>%])}<]%b()", function(list)
 				-- `x(%rip)`, `x(,%rax,4)` and `%st(1)` are operands.
 				return not list:find("^.%(%s*[%%,%d]") and list:sub(1, 1) .. blank(list:sub(2)) or nil
@@ -207,8 +227,8 @@ function M.parse(line)
 		:gsub("^%s*%x%x [%x ]*\t", "")
 	local prefix
 	local mnemonic, rest = line:match("^%s*([%a_][%w_.]*)%s*(.-)%s*$")
-	while mnemonic and prefixes[mnemonic] ~= nil do
-		prefix = prefixes[mnemonic] or prefix
+	while mnemonic and M.prefixes[mnemonic] ~= nil do
+		prefix = M.prefixes[mnemonic] or prefix
 		mnemonic, rest = rest:match("^([%a_][%w_.]*)%s*(.*)$")
 	end
 	-- The two headings of a disassembly: `Disassembly of section .text:` and `t.o: file format elf64-x86-64`.

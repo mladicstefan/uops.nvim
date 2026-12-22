@@ -388,6 +388,10 @@ local cases = {
 	{ "\tcall\toperator new[](unsigned long)", "operator new[](unsigned long):" },
 	{ "\tcall\tVec::operator<(Vec const&) const", "Vec::operator<(Vec const&) const:" },
 	{ "\tcall\tVec::operator,(int)", "Vec::operator,(int):" },
+	-- As llvm-cxxfilt writes `operator< <foo>`, and an overload for constant objects.
+	{ "\tcall\tbool operator<<foo>(foo, foo)", "bool operator<<foo>(foo, foo):" },
+	{ "\tcall\tbool operator<<(anonymous namespace)::T>(foo)", "bool operator<<(anonymous namespace)::T>(foo):" },
+	{ "\tcall\tVec::operator int&() const", false },
 	{ "\tjmp\t*foo(,%rax,8)", "foo:" },
 	{ '\t.string\t"foo"', false },
 	{ "\t.set\tB::B(int, char),B::B(long, char)", "B::B(long, char):" },
@@ -422,6 +426,9 @@ vim.list_extend(cxx, {
 	"operator new[](unsigned long):",
 	"Vec::operator<(Vec const&) const:",
 	"Vec::operator,(int):",
+	"bool operator<<foo>(foo, foo):",
+	"bool operator<<(anonymous namespace)::T>(foo):",
+	"Vec::operator int&():",
 })
 local cbuf = vim.api.nvim_create_buf(false, true)
 vim.api.nvim_buf_set_lines(cbuf, 0, -1, false, cxx)
@@ -475,6 +482,41 @@ numeral("AArch64 numeric label", {
 local pair = numeral("two numeric references", { "1:", "\t.long 1b, 2f, foo", "2:", "foo:" }, { [2] = 1 })
 check("numeric reference under the cursor", labels.target(pair, 2, 12), 3)
 check("name beside a numeric reference", labels.target(pair, 2, 17), 4)
+numeral("character constant", {
+	"1:",
+	"\tcmpb $'#', %al; 1: nop",
+	"\tjne,pt 1b",
+	"\tcmpb $'\"', %al; 1: nop; cmpb $'\"', %al",
+	"\tjne 1b",
+	"\tcmpb $'\\\"', %al; 1: nop; cmpb $';', %al",
+	"\tjne 1b",
+	"\tcmpb $'#, %al; 1: nop",
+	"\tjne 1b",
+	'\t.string "\\"; 1: b"',
+	"\tjne 1b",
+}, { [3] = 2, [5] = 4, [7] = 6, [9] = 8, [11] = 8 })
+local edited = numeral("before an edit", { "1:", "\tnop", "\tjmp 1b" }, { [3] = 1 })
+vim.api.nvim_buf_set_lines(edited, 1, 2, false, { "\t1: nop" })
+check("numeric label after an edit", labels.target(edited, 3, 1), 2)
+-- The first line is from Clang with -masm=intel.
+numeral("function called like an instruction with a prefix", {
+	"\tlock\t\tadd\tdword ptr [rip + counter], 7",
+	"add:",
+	"\tlock incl\t(%rax)",
+	"inc:",
+	"incl:",
+	"\tnotrack jmp\t*%rax",
+	"jmp:",
+	"\trep movsb",
+	"movsb:",
+	"\tlock; add foo",
+	"foo:",
+	"\tnop; add $1, foo(%rip)",
+	"1:lock add $1, foo(%rip)",
+	"lock:",
+	"\tcall\tlock",
+	"counter:",
+}, { [1] = 16, [3] = false, [6] = false, [8] = false, [10] = 11, [12] = 11, [13] = 11, [15] = 14 })
 numeral("function called like an instruction", {
 	"add:",
 	"\taddl\tfoo(%rip), %eax",
@@ -487,6 +529,16 @@ numeral("function called like an instruction", {
 numeral("uncertain", { "1:", "\t.macro m", "1:\tnop", "\t.endm", "\tm", "\tjmp 1b" }, { [6] = false })
 numeral("uncertain", { "1:", "\t.rept 2", "\tjmp 1b", "\t.endr", "\tjmp 1b" }, { [3] = false, [5] = 1 })
 numeral("uncertain", { "1:", "\tnop; .rept 2", "1:", "\t.endr", "\tjmp 1b" }, { [5] = false })
+numeral("uncertain", { "1:", "\t.irp x,a,b", "1:", "\t.endr", "\tjmp 1b" }, { [5] = false })
+numeral("uncertain", { "1:", "\t.irpc x,ab", "1:", "\t.endr", "\tjmp 1b" }, { [5] = false })
+for _, condition in ipairs({ "#if X", "#ifdef X", "#ifndef X" }) do
+	numeral("uncertain past " .. condition, { "\tjmp 1f", condition, "1:", "#endif" }, { [1] = false })
+end
+numeral("uncertain", { "1:", "\t.rept 2; jmp 1b; .endr" }, { [2] = false })
+numeral("word in column one", { "foo:", "foo x" }, { [2] = 1 })
+numeral("uncertain", { "1:", "#if 0", "1:", "#endif", "\tjmp 1b" }, { [5] = false })
+numeral("uncertain", { "1:", "#ifdef X", "1:", "#else", "\tjmp 1b" }, { [5] = false })
+numeral("uncertain", { '#include "m.h"', "1:", "X", "\tjmp 1b" }, { [4] = false })
 numeral("uncertain", { "1:", "\t.if X", "1:", "\t.endif", "\tjmp 1b" }, { [5] = false })
 numeral("uncertain", { "1:", "/* a", "1:", "*/", "\tjmp 1b" }, { [5] = false })
 numeral("uncertain", { "#define X 1: nop", "1:", "X", "\tjmp 1b" }, { [4] = false })
@@ -1743,6 +1795,21 @@ else
 				"g():",
 			},
 		},
+		-- GCC at -O0. `C5` is the group of both constructors.
+		["a constructor of GCC"] = {
+			{
+				'\t.section\t.text._ZN3FooC2Ei,"axG",@progbits,_ZN3FooC5Ei,comdat',
+				"_ZN3FooC2Ei:",
+				"\t.set\t_ZN3FooC1Ei,_ZN3FooC2Ei",
+				"\tcall\t_ZN3FooC1Ei",
+			},
+			{
+				'\t.section\t.text._ZN3FooC2Ei,"axG",@progbits,_ZN3FooC5Ei,comdat',
+				"Foo::Foo(int):",
+				"\t.set\tFoo::Foo(int),Foo::Foo(int)",
+				"\tcall\tFoo::Foo(int)",
+			},
+		},
 		["C++ names defined elsewhere that would be equal"] = {
 			{ "\t.quad\t_ZN1FD1Ev", "\t.quad\t_ZN1FD0Ev", "\t.quad\t_Z1gv" },
 			{ "\t.quad\t_ZN1FD1Ev", "\t.quad\t_ZN1FD0Ev", "\t.quad\tg()" },
@@ -1761,6 +1828,27 @@ else
 		},
 	}) do
 		check("demangle " .. name, (demangled(case[1])), table.concat(case[2], "\n"))
+	end
+	-- Every operator as a template, `int operator==<int, char>(int, char)`, and nothing in it is a name of its own.
+	local codes =
+		[[eq ne lt gt le ge ss pl mi ml dv rm eo an or co nt aS pL mI mL dV rM aN oR eO ls rs lS rS aa oo pp mm
+		cm pm pt cl ix nw na dl da aw]]
+	for op in codes:gmatch("%a+") do
+		local name = ("_Z%sIicEiT_T0_"):format(op)
+		local text =
+			demangled({ name .. ":", "\tleaq\t" .. name .. "(%rip), %rax", "\tcall\t" .. name, "int:", "char:" })
+		local buf = vim.api.nvim_create_buf(false, true)
+		vim.api.nvim_buf_set_lines(buf, 0, -1, false, vim.split(text, "\n"))
+		local lines, seen = vim.api.nvim_buf_get_lines(buf, 0, -1, false), {}
+		for row = 2, 3 do
+			for col = 1, #lines[row] do
+				seen[labels.target(buf, row, col) or 0] = true
+			end
+		end
+		check("operator " .. lines[1], text:find("_Z") or vim.inspect(vim.tbl_keys(seen)), "{ 1 }")
+		check("operator without syntax " .. lines[1], asm.plain(lines[1]):find("operator%p"), nil)
+		check("operand " .. lines[2], #asm.parse(lines[2]).ops, 2)
+		check("operand " .. lines[3], asm.parse(lines[3]).ops[1].kind, "rel")
 	end
 	if vim.fn.executable("rustfilt") == 1 then
 		check(
@@ -1800,6 +1888,11 @@ else
 	for _, name in ipairs({ "a #0 b", "a ;b", "x //y", "f() requires {a < b}", "f() requires a, b", "operator x)(" }) do
 		script = ("printf 'uops\\n%s\\n'"):format(name)
 		check("a C++ name that cannot be found again, " .. name, (demangled({ "_Z1:" })), "_Z1:")
+	end
+	-- As llvm-cxxfilt writes `operator< <foo>`.
+	for _, name in ipairs({ "bool operator<<foo>(foo, foo)", "bool operator<<(anonymous namespace)::T>(foo)" }) do
+		script = ("printf 'uops\\n%s\\n'"):format(name)
+		check("a template of operator<, " .. name, (demangled({ "_Z1:" })), name .. ":")
 	end
 	script = "exit 3"
 	local kept = vim.api.nvim_create_buf(false, true)

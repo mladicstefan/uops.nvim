@@ -99,7 +99,7 @@ local function labels(buf)
 		entry.rows, entry.repeated = M.scan(vim.api.nvim_buf_get_lines(buf, 0, -1, false))
 		cache[buf] = entry
 	end
-	return entry.rows, entry.repeated
+	return entry.rows, entry.repeated, entry
 end
 
 -- Whether one address, in hexadecimal without leading zeros, is lower than another. A number cannot hold 64 bits.
@@ -238,7 +238,9 @@ end
 -- A line without comments and strings.
 local function code(line, isarm)
 	return (
-		line:gsub("\\.", "__")
+		line:gsub("'\\?\"'", asm.blank)
+			:gsub("'[#;]'?", asm.blank)
+			:gsub("\\.", "__")
 			:gsub('"[^"]*"', asm.blank)
 			:gsub("/%*.-%*/", asm.blank)
 			:gsub(isarm and "^%s*#.*" or "#.*", "")
@@ -266,7 +268,7 @@ end
 local function numeral(line, isarm, col)
 	local first
 	for _, part in ipairs(statements(code(line, isarm))) do
-		if part.text:find("^%s*[%a.][%w.]*%s") and not part.text:find("^%s*%x%x ") then
+		if part.text:find("^%s*[%a.][%w.,]*%s") and not part.text:find("^%s*%x%x ") then
 			for from, number, way, to in part.text:gmatch("%f[%w_.]()(%d+)([bf])()%f[^%w_.]") do
 				if not part.text:find("^%s*<", to) then
 					local ref = { number = number, way = way, at = part.at, from = part.from + from - 1 }
@@ -285,42 +287,91 @@ end
 -- What makes the assembler repeat, skip or add lines, so that the text does not show which label is the nearest.
 local blocks =
 	{ macro = 1, rept = 1, rep = 1, irp = 1, irpc = 1, endm = -1, endr = -1, endif = -1, include = math.huge }
+-- shortcut: labels in macros of the C preprocessor are not known, so a file with one of these lines before the reference
+-- gets no jump, until hand-written files need one.
+local preprocessor = {}
+for word in ("define include if ifdef ifndef elif else endif"):gmatch("%l+") do
+	preprocessor[word] = true
+end
 
--- The row that `1b` or `1f` means: the last `1:` before it or the next one after it, or nil when that is not certain.
-local function nearest(buf, row, ref, isarm)
-	local label, depth, found = ref.number .. "%s*:", 0, nil
-	for at, line in ipairs(vim.api.nvim_buf_get_lines(buf, 0, -1, false)) do
+-- The numeric labels of a buffer by number, each `{ row, at, open }`, and where blocks start and end, each
+-- `{ row, at, depth }`.
+local function numbers(buf, isarm)
+	local _, _, entry = labels(buf)
+	if entry.numbers then
+		return entry.numbers, entry.changes
+	end
+	local found, changes, depth = {}, {}, 0
+	local function change(row, at, by)
+		if by ~= 0 then
+			depth = depth + by
+			changes[#changes + 1] = { row = row, at = at, depth = depth }
+		end
+	end
+	for row, line in ipairs(vim.api.nvim_buf_get_lines(buf, 0, -1, false)) do
 		local word = line:match("^%s*%.(%l+)")
-		-- shortcut: labels in macros of the C preprocessor are not known, so a file with `#include` or `#define` before the
-		-- reference gets no jump, until hand-written files need one.
-		if line:find("^#%s*define%s") or line:find("^#%s*include%s") then
-			depth = math.huge
+		if preprocessor[line:match("^#%s*(%l+)%f[%A]")] then
+			change(row, 0, math.huge)
 		elseif
-			at == row
-			or blocks[word]
+			blocks[word]
 			or word and word:find("^if")
 			or line:find(";", 1, true)
 			or line:find("/*", 1, true)
-			or line:find(label)
+			or line:find(":", 1, true) and line:find("%d%s*:")
 		then
 			line = code(line, isarm)
 			for _, part in ipairs(statements(line)) do
-				local after = at > row or at == row and part.at > ref.at
-				if after and ref.way == "b" then
-					return found
-				elseif depth > 0 and (part.labels[ref.number] or at == row and part.at == ref.at) then
-					return
-				elseif part.labels[ref.number] and (after or ref.way == "b") then
-					found = at
-				end
-				if found and ref.way == "f" then
-					return found
+				for name in pairs(part.labels) do
+					found[name] = found[name] or {}
+					table.insert(found[name], { row = row, at = part.at, open = depth > 0 })
 				end
 				word = part.text:match("^%s*%.(%l+)") or ""
-				depth = depth + (blocks[word] or word:find("^if") or 0)
+				change(row, part.at, blocks[word] or word:find("^if") or 0)
 			end
 			-- A comment that goes on.
-			depth = line:find("/*", 1, true) and math.huge or depth
+			change(row, #line, line:find("/*", 1, true) and math.huge or 0)
+		end
+	end
+	entry.numbers, entry.changes = found, changes
+	return found, changes
+end
+
+-- The row that `1b` or `1f` means: the last `1:` before it or the next one after it, or nil when that is not certain.
+local function nearest(buf, row, ref, isarm)
+	local found, changes = numbers(buf, isarm)
+	local depth, last = 0, nil
+	for _, change in ipairs(changes) do
+		if change.row < row or change.row == row and change.at < ref.at then
+			depth = change.depth
+		end
+	end
+	if depth > 0 then
+		return
+	end
+	for _, label in ipairs(found[ref.number] or {}) do
+		local after = label.row > row or label.row == row and label.at > ref.at
+		if after and ref.way == "b" then
+			break
+		elseif label.open then
+			return
+		elseif after then
+			return label.row
+		end
+		last = ref.way == "b" and label.row or nil
+	end
+	return last
+end
+
+-- Where the prefixes and mnemonics of a line start. A function can be called `add` or `b`, but these words are no names.
+local function mnemonics(line)
+	local found = {}
+	for _, part in ipairs(statements(line)) do
+		local from = part.text:match("^%s*()")
+		-- A word in column one is a label, not a mnemonic.
+		while from and part.from + from > 2 do
+			found[part.from + from - 1] = true
+			local word, to = part.text:match("^([%w.]+)%s*()", from)
+			from = word and asm.prefixes[word:lower()] ~= nil and to or nil
 		end
 	end
 	return found
@@ -332,14 +383,13 @@ function M.target(buf, row, col)
 	if functions then
 		return address(buf, functions, row, line)
 	end
-	-- A function can be called `add` or `b`, so the mnemonic is no name.
-	local operands = line:match("^%s*[%w_.$]+:%s+[%w.]+()") or line:match("^%s+[%w.]+()") or 1
+	local skipped = mnemonics(line)
 	-- The label under the cursor, otherwise the first one. Names that start there and are longer come later.
 	local best, under = nil, false
 	for _, label in ipairs(mentions(buf, line)) do
 		local hit = col >= label.from and col <= label.to
 		local better = not best or (hit and not under) or (hit == under and label.from == best.from)
-		if label.row ~= row and label.from >= operands and better then
+		if label.row ~= row and not skipped[label.from] and better then
 			best, under = label, hit
 		end
 	end

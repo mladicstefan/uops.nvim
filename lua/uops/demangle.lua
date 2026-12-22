@@ -36,13 +36,18 @@ local function collect(lines)
 	local found, starts, seen = { rust = {}, cpp = {} }, {}, {}
 	for _, line in ipairs(lines) do
 		if named(line) then
+			local section = line:find("^%s*%.section")
 			for word in line:gmatch(WORD) do
 				if not seen[word] then
-					seen[word] = true
 					local kind, from = language(word)
-					if kind then
-						table.insert(found[kind], word)
-						starts[word] = from
+					-- GCC groups the variants of a constructor under `_ZN3FooC5Ei`, which is no symbol and stays. The group of a
+					-- symbol has a name that other lines hold too.
+					if not (section and kind == "cpp") then
+						seen[word] = true
+						if kind then
+							table.insert(found[kind], word)
+							starts[word] = from
+						end
 					end
 				end
 			end

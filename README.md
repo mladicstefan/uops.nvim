@@ -311,10 +311,12 @@ functions with a concept from Clang, and all of them when `c++filt` is missing o
 stay mangled:
 
 - Different names that would become the same text, such as the destructors `_ZN3FooD0Ev` and
-  `_ZN3FooD2Ev` of one class, or two static variables called `n` in one function. A constructor with
-  two names for one address in the file, as compilers usually write it, does become `Foo::Foo()`.
+  `_ZN3FooD2Ev` of a class with a virtual one, the constructors of a class with virtual bases, or two
+  static variables called `n` in one function. A constructor with two names for one address does
+  become `Foo::Foo()`.
 - Section names such as `.text._ZN3Foo3barEi`. The name after them, of the group that the linker
-  merges, becomes readable, so `:Uops definition` still finds it.
+  merges, becomes readable, so `:Uops definition` still finds it. GCC's names for a group of
+  constructors or destructors, such as `_ZN3FooC5Ei`, stay as they are, because nothing has that name.
 - The contents of strings, and file names.
 - Names with letters outside ASCII, and a few with a constraint such as `requires { a < b; }`.
 
@@ -661,7 +663,7 @@ about.
   through a 32-bit register have no timings.
 - `:Uops definition` does not follow `1b` or `1f` when the text does not show which label is meant:
   inside or past a `.macro`, `.rept` or `.if` with a label of that number, and after an `#include`,
-  a `#define` or a comment of several lines.
+  a `#define`, an `#if` or a comment of several lines.
 - When inline assembly puts `lock` on a line of its own, the instruction on the next line shows the
   timings without it.
 - The numbers are per instruction and say nothing about how a whole loop behaves. Use
