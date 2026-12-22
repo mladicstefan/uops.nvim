@@ -1,3 +1,4 @@
+local demangle = require("uops.demangle")
 local source = require("uops.source")
 
 local M = {}
@@ -5,6 +6,7 @@ local M = {}
 -- Outside the timing cache, which `:Uops refresh` deletes.
 M.dir = vim.fs.joinpath(vim.fn.stdpath("cache"), "uops-asm")
 
+-- From the start of a build until its result is open, so that an older result never replaces a newer one.
 local running = false
 
 function M.output(path, args)
@@ -53,6 +55,7 @@ end
 local function attempt(action)
 	local ok, err = pcall(action)
 	if not ok then
+		running = false
 		err = vim.split(tostring(err), "\n")[1]
 		err = err:match("E%d+: .*") or err:gsub("^.-:%d+: ", "")
 		vim.notify("uops: " .. err, vim.log.levels.ERROR)
@@ -161,20 +164,50 @@ local function locate(stdout, root)
 	return nil, newest ~= nil
 end
 
-local function save(from, out)
-	local file = assert(io.open(from, "rb"))
+local function read(path)
+	local file, err = io.open(path, "rb")
+	if not file then
+		return nil, err
+	end
 	local text = file:read("*a")
 	file:close()
-	file = assert(io.open(out, "wb"))
-	assert(file:write(M.strip(text)))
-	assert(file:close())
+	return text
+end
+
+local function save(text, out)
+	-- A new timestamp makes Neovim load the buffer again, or ask when it has unsaved changes. Those are kept.
+	if not vim.bo[vim.fn.bufadd(out)].modified and text ~= read(out) then
+		local file = assert(io.open(out, "wb"))
+		assert(file:write(text))
+		assert(file:close())
+	end
+end
+
+local function names(text, cb)
+	if vim.fn.executable("rustfilt") == 0 then
+		vim.notify_once("uops: rustfilt not found, names stay mangled (cargo install rustfilt)", vim.log.levels.WARN)
+		return cb(text)
+	end
+	demangle.lines(vim.split(text, "\n", { plain = true }), function(lines, err)
+		if err then
+			vim.notify("uops: " .. err, vim.log.levels.ERROR)
+		end
+		attempt(function()
+			cb(lines and table.concat(lines, "\n") or text)
+		end)
+	end)
 end
 
 local function show(win, out, path, lnum, root)
 	win = vim.api.nvim_win_is_valid(win) and win or vim.api.nvim_get_current_win()
 	vim.api.nvim_win_call(win, function()
 		vim.cmd("normal! m'")
-		vim.cmd("hide edit " .. vim.fn.fnameescape(out))
+		-- `:edit` refuses a buffer with unsaved changes that the window already shows.
+		local buf = vim.fn.bufadd(out)
+		vim.cmd(vim.bo[buf].modified and "hide buffer " .. buf or "hide edit " .. vim.fn.fnameescape(out))
+		if vim.bo.modified then
+			vim.notify("uops: not updated, this buffer has unsaved changes (:e! drops them)", vim.log.levels.WARN)
+		end
 		-- Neovim takes a short file with `.ident` near the top for VAX assembly.
 		if vim.bo.filetype == "vmasm" then
 			vim.bo.filetype = "asm"
@@ -212,6 +245,7 @@ local function build(path, args, raw, done)
 	local function finish(result)
 		if result.code ~= 0 or result.signal ~= 0 then
 			return when_normal(function()
+				running = false
 				fail(result, cmd[1], root)
 			end)
 		end
@@ -229,6 +263,7 @@ local function build(path, args, raw, done)
 			done(file)
 			return raw and vim.uv.fs_unlink(raw)
 		end
+		running = false
 		vim.notify(
 			not several and ("uops: %s wrote no assembly"):format(cmd[1])
 				or "uops: rustc wrote several assembly files (LTO or more than one codegen unit)"
@@ -240,7 +275,6 @@ local function build(path, args, raw, done)
 		cmd,
 		{ cwd = root, text = true, env = { CARGO_TERM_COLOR = "never" } },
 		vim.schedule_wrap(function(result)
-			running = false
 			attempt(function()
 				finish(result)
 			end)
@@ -249,7 +283,8 @@ local function build(path, args, raw, done)
 	running = true
 end
 
-function M.run(args)
+--- `rustnames`: whether to demangle the output of a Rust file.
+function M.run(args, rustnames)
 	local win, path = vim.api.nvim_get_current_win(), vim.api.nvim_buf_get_name(0)
 	local lnum, modified = vim.api.nvim_win_get_cursor(win)[1], vim.bo.modified
 	local raw = vim.fn.tempname()
@@ -264,11 +299,19 @@ function M.run(args)
 	attempt(function()
 		vim.fn.mkdir(M.dir, "p")
 		build(path, args, not root and raw or nil, function(file)
-			local out = M.output(path, args)
-			save(file, out)
-			when_normal(function()
-				show(win, out, path, lnum, root)
-			end)
+			local out, text = M.output(path, args), M.strip(assert(read(file)))
+			local function finish(final)
+				when_normal(function()
+					running = false
+					save(final, out)
+					show(win, out, path, lnum, root)
+				end)
+			end
+			if rustnames and vim.filetype.match({ filename = path }) == "rust" then
+				names(text, finish)
+			else
+				finish(text)
+			end
 		end)
 		if modified then
 			vim.notify("uops: building… the file on disk, without your unsaved changes", vim.log.levels.WARN)
