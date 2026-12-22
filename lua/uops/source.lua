@@ -41,6 +41,9 @@ local function files(buf)
 end
 
 function M.locate(buf, row)
+	if not next(files(buf)) then
+		return
+	end
 	for at = row, 1, -1 do
 		local line = vim.api.nvim_buf_get_lines(buf, at - 1, at, false)[1]
 		local id, lnum, col = line:match("^%s*%.loc%s+(%d+)%s+(%d+)%s*(%d*)")

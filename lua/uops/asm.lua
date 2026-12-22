@@ -23,6 +23,8 @@ local prefixes = {
 	notrack = false,
 	bnd = false,
 	data16 = false,
+	cs = false,
+	addr32 = false,
 }
 
 local opening = { ["("] = true, ["["] = true, ["<"] = true, ["{"] = true }
@@ -88,7 +90,7 @@ local function att(s, branch)
 end
 
 local function intel(s, branch)
-	local value = tonumber(s)
+	local value = not branch and tonumber(s)
 	local op = register(s) or (value and { kind = "imm", value = value })
 	if op or s:find("^offset ") then
 		return op or { kind = "imm" }
@@ -135,6 +137,7 @@ end
 
 function M.parse(line)
 	-- Demangled names: first the crate hash in `core[ca6b92032f8209e6]::ptr`, then the `(` in `split::<'('>`.
+	-- The last step drops the bytes that a disassembly can show between the address and the instruction.
 	line = line:lower()
 		:gsub("%[%x+%]::", "::")
 		:gsub("'[%(%)%[%]<>{},%%]'", "'_'")
@@ -143,13 +146,15 @@ function M.parse(line)
 		:gsub("%s+[#;].*$", "")
 		:gsub("%s*//.*$", "")
 		:gsub("^%s*[%w_.$@?]+:", "")
+		:gsub("^%s*%x%x [%x ]*\t", "")
 	local prefix
 	local mnemonic, rest = line:match("^%s*([%a_][%w_.]*)%s*(.-)%s*$")
 	while mnemonic and prefixes[mnemonic] ~= nil do
 		prefix = prefixes[mnemonic] or prefix
 		mnemonic, rest = rest:match("^([%a_][%w_.]*)%s*(.*)$")
 	end
-	if not mnemonic then
+	-- The two headings of a disassembly: `Disassembly of section .text:` and `t.o: file format elf64-x86-64`.
+	if not mnemonic or mnemonic == "disassembly" or mnemonic == "file" then
 		return
 	end
 	if prefix == "REPE" and (mnemonic:find("^bsf") or mnemonic:find("^ret")) then

@@ -47,6 +47,7 @@ local function evidence(line)
 	return isarm - isx86
 end
 
+-- Whether the code is AArch64, and the format of a disassembly when it names a CPU that is not x86.
 local function scan(buf)
 	local score = 0
 	for top = 0, math.min(2000, vim.api.nvim_buf_line_count(buf)) - 1, 100 do
@@ -55,16 +56,19 @@ local function scan(buf)
 			break
 		end
 		for _, line in ipairs(vim.api.nvim_buf_get_lines(buf, top, top + 100, false)) do
+			-- At the end of the line, after a path of any length.
+			local format = line:find("^%S") and line:sub(-80):match(":%s+file format (.*)$")
 			line = line:sub(1, 200)
-			if data[line:match("^%s*(%l+)%s")] then
+			if format then
+				local cpu = format:lower()
+				-- GNU objdump calls a file without a header `binary`, which says nothing about the CPU.
+				local x86 = cpu:find("x86%-64") or cpu:find("i%d86") or cpu:find("iamcu") or cpu:find("^binary")
+				return (cpu:find("aarch64") or cpu:find("arm64")) ~= nil, not x86 and format or nil
+			elseif data[line:match("^%s*(%l+)%s")] then
 				-- No evidence. Tested first because data tables are the long case.
 			elseif line:find("^%s*%.arch%s+armv[89]") or line:find("^// %%bb%.") then
 				return true
 			elseif not line:find("^%s+%.") then
-				local format = line:find("file format ", 1, true) and line:match("^%S.*:%s+file format (.*)$")
-				if format then
-					return (format:find("aarch64") or format:find("arm64")) ~= nil
-				end
 				score = score + (line:find("^%s*[%w_]") and evidence(line) or 0)
 				if math.abs(score) >= 20 then
 					return score > 0
@@ -75,16 +79,29 @@ local function scan(buf)
 	return score > 0
 end
 
---- Whether the buffer holds AArch64 assembly; 0 is the current buffer.
-function M.detect(buf)
+local function detect(buf)
 	buf = buf ~= 0 and buf or vim.api.nvim_get_current_buf()
 	local tick = vim.api.nvim_buf_get_changedtick(buf)
 	local entry = cache[buf]
 	if not entry or entry.tick ~= tick then
-		entry = { tick = tick, arm = scan(buf) }
+		entry = { tick = tick }
+		entry.arm, entry.format = scan(buf)
 		cache[buf] = entry
 	end
-	return entry.arm
+	return entry
+end
+
+--- Whether the buffer holds AArch64 assembly; 0 is the current buffer.
+function M.detect(buf)
+	return detect(buf).arm
+end
+
+--- Why the buffer gets no timings, or nil for x86; 0 is the current buffer.
+function M.untimed(buf)
+	local entry = detect(buf)
+	return entry.arm and "uops.info has no ARM measurements"
+		or entry.format and "uops.info has no measurements for " .. entry.format
+		or nil
 end
 
 return M

@@ -45,39 +45,63 @@ local function scan(buf)
 		end
 	end
 	local nasm = vim.bo[buf].filetype == "nasm"
+	-- In a disassembly the address of `label` and the number of the section, which is nil in ordinary assembly.
+	local address, section
 	local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
 	for row, line in ipairs(lines) do
 		local first, second = line:byte(1, 2)
-		if first == 9 or first == 32 then
+		local indented, code = first == 9 or first == 32, nil
+		if section then
+			-- `142d0:`, perhaps the bytes, a tab and the instruction. A relocation, `5c: R_X86_64_PLT32`, is none.
+			local tab = line:find("\t", 1, true)
+			local letter, _, space = line:byte((tab or #line) + 1, (tab or #line) + 3)
+			-- The pattern would take most of the time on 800,000 rows, so a letter with no `c3 ` after the tab goes without.
+			code = tab ~= 1 and tab and letter and letter >= 97 and letter <= 122 and space ~= 32 and indented
+				or line:find("^%s*%x+:[%x%s]*\t%a")
+		elseif indented then
 			if second == 9 or second == 32 then
 				second = line:byte(line:find("%S") or 1)
 			end
 			-- An instruction is an indented line that starts with a letter; `main:\tnop` on one line is missed.
 			local letter = second and (second >= 97 and second <= 122 or second >= 65 and second <= 90)
-			if letter and not (nasm and directives[line:match("%a+"):lower()]) then
-				if label then
-					close(at - 1)
-					fold = { name = label, first = at, count = 0 }
-					add(fold)
-					entry.functions[#entry.functions + 1] = fold
-					entry.named[label] = fold
-					label = nil
-				end
-				-- GCC puts a switch's jump table in the middle of its function, so code after it is still the function.
-				gap = nil
-				if fold then
-					fold.count = fold.count + 1
-				end
+			code = letter and not (nasm and directives[line:match("%a+"):lower()])
+		end
+		if code then
+			if label then
+				close(at - 1)
+				fold = { name = label, first = at, count = 0, address = address, section = section }
+				add(fold)
+				entry.functions[#entry.functions + 1] = fold
+				entry.named[label] = fold
+				label = nil
 			end
-		elseif first ~= 46 or (second ~= 76 and not nasm) then
+			-- GCC puts a switch's jump table in the middle of its function, so code after it is still the function.
+			gap = nil
+			if fold then
+				fold.count = fold.count + 1
+			end
+		elseif not indented and (first ~= 46 or (second ~= 76 and not nasm)) then
 			-- Every name starting with `.L` is local; in NASM every name starting with a dot is, and in inline asm `1:`.
-			local name = labels.name(line)
-			if name and not name:find("^%d+$") then
+			local name, start = labels.name(line)
+			section = section or start and 1
+			-- Past the first header only headers are labels.
+			if name and (start or not section) and not name:find("^%d+$") then
 				gap = gap or (label and at)
-				label, at = name, row
+				label, at, address = name, row, start
+			elseif section and (line:find("^Disassembly of section ") or line:find(":%s+file format ")) then
+				-- Stays in view as a heading: the next section, or the next file of an archive.
+				gap = gap or (label and at)
+				close(row - 1)
+				fold, label, gap, section = nil, nil, nil, section + 1
 			end
 		end
-		if not gap and not label and line:find("^%s*%.?section%s") and not line:find('^%s*%.?section%s+"?%.text') then
+		if
+			not section
+			and not gap
+			and not label
+			and line:find("^%s*%.?section%s")
+			and not line:find('^%s*%.?section%s+"?%.text')
+		then
 			gap = row
 		end
 	end
@@ -87,7 +111,8 @@ local function scan(buf)
 	return entry
 end
 
--- In buffer order, each `{ name, first, last, count }`: 1-based rows, both ends included, and the instruction count.
+-- In buffer order, each `{ name, first, last, count }`: 1-based rows, both ends included, and the instruction count. In a
+-- disassembly also `address`, in hexadecimal without leading zeros, and `section`, a number.
 function M.functions(buf)
 	return scan(buf).functions
 end

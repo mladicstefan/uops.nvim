@@ -138,8 +138,9 @@ local function measurements(buf, insn, line, cb)
 	if not insn then
 		return cb({})
 	end
-	if arm.detect(buf) then
-		return cb({ "uops.info has no ARM measurements" })
+	local untimed = arm.untimed(buf)
+	if untimed then
+		return cb({ untimed })
 	end
 	if not M.host().archs then
 		return cb({ ("uops: unsupported CPU (%s), set `uarch` in setup()"):format(host.id or "not x86 Linux") })
@@ -242,8 +243,14 @@ end
 
 function M.definition()
 	local buf, at = vim.api.nvim_get_current_buf(), vim.api.nvim_win_get_cursor(0)
-	if labels.jump(buf, at[1], at[2] + 1) then
+	local found, unlinked = labels.jump(buf, at[1], at[2] + 1)
+	if found then
 		return
+	elseif unlinked then
+		return vim.notify(
+			"uops: no jump, the address is this line or the next (object files get their targets when linked)",
+			vim.log.levels.WARN
+		)
 	elseif #vim.lsp.get_clients({ bufnr = buf, method = "textDocument/definition" }) > 0 then
 		return vim.lsp.buf.definition()
 	end
@@ -252,7 +259,7 @@ end
 
 -- Whether inline timings are drawn in the buffer once the tables are loaded.
 function M.timed(buf)
-	return vim.b[buf].uops_inline == true and not arm.detect(buf)
+	return vim.b[buf].uops_inline == true and not arm.untimed(buf)
 end
 
 function M.inline(enable)
@@ -260,8 +267,9 @@ function M.inline(enable)
 		enable = not vim.b.uops_inline
 	end
 	vim.b.uops_inline = enable
-	if arm.detect(0) then
-		return enable and vim.notify("uops: uops.info has no ARM measurements", vim.log.levels.WARN)
+	local untimed = arm.untimed(0)
+	if untimed then
+		return enable and vim.notify("uops: " .. untimed, vim.log.levels.WARN)
 	end
 	if enable and not M.host().archs then
 		return vim.notify("uops: unsupported CPU, set `uarch` in setup()", vim.log.levels.WARN)
@@ -308,7 +316,7 @@ local function attach(buf)
 		vim.b[buf].uops_inline = config.inline
 	end
 	fold(buf)
-	if not arm.detect(buf) then
+	if not arm.untimed(buf) then
 		warm()
 	end
 end

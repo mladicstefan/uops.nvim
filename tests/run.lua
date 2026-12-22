@@ -92,6 +92,28 @@ local lines = {
 	["\tret"] = "RET_NEAR",
 	["\tsar\trax"] = "SAR (R64, 1)",
 	["\tMOV\tRAX, QWORD PTR [RDI]"] = "MOV (R64, M64)",
+	["    13a4:      \tje\t0x1346 <pick+0x36>"] = "JZ (Rel32)",
+	["    11b8:      \tcallq\t0x1300 <helper>"] = "CALL_NEAR (Rel32)",
+	["    11b8:      \tcallq\t0x1300"] = "CALL_NEAR (Rel32)",
+	["   15900:      \tcallq\t0x159a0 <core::ptr::drop_in_place::<(alloc::string::String, alloc::vec::Vec<u64>)>>"] = "CALL_NEAR (Rel32)",
+	["    10a6:      \tsubq\t$0x328, %rsp            # imm = 0x328"] = "SUB (R64, I32)",
+	["    11fd:      \tandq\t$-0x10, %rsp"] = "AND (R64, I8)",
+	["    10be:      \tmovq\t%r8, 0x318(%rsp)"] = "MOV (M64, R64)",
+	["    10b5:      \tmovq\t%fs:0x28, %r8"] = "MOV (R64, M64)",
+	["       a:      \tleal\t0x10(%rdi), %eax"] = "LEA_B_D8 (R32)",
+	["    131d:      \tleaq\t0xcf8(%rip), %rax       # 0x201c <_IO_stdin_used+0x1c>"] = "LEA_R_D32 (R64)",
+	["    1026:      \tjmpq\t*0x2fcc(%rip)           # 0x3ff8 <_GLOBAL_OFFSET_TABLE_+0x10>"] = "JMP (M64)",
+	["    11e2:      \tnopw\t%cs:(%rax,%rax)"] = "NOP (M16)",
+	["   15826:      \tint3"] = "INT3",
+	["  1c689c:      \taddr32\t\tcallq\t0x3cedf0 <error+0x35770>"] = "CALL_NEAR (Rel32)",
+	["   1f93b:      \tlock decq\t(%rax)"] = "DEC_LOCK (M64)",
+	["1400011bd:     \tandl\t$0x1, %eax"] = "AND (R32, I8)",
+	["    11b8:\te8 43 01 00 00       \tcall   1300 <helper>"] = "CALL_NEAR (Rel32)",
+	["    109d:\t66 0f 6f ec          \tmovdqa %xmm4,%xmm5"] = "MOVDQA_0F6F (XMM, XMM)",
+	["    11e2:\t66 2e 0f 1f 84 00 00 \tcs nopw 0x0(%rax,%rax,1)"] = "NOP (M16)",
+	["    1484: 48 83 c4 08                  \tadd\trsp, 0x8"] = "ADD (R64, I8)",
+	["    10b4:\t00 "] = false,
+	["0000000000001300 <helper>:"] = false,
 	["\t.cfi_def_cfa_offset 16"] = false,
 	[".LBB0_3:"] = false,
 	["\t.p2align\t4"] = false,
@@ -206,6 +228,19 @@ vim.api.nvim_buf_set_lines(buf, 0, -1, false, {
 for row, want in pairs({ [5] = "/src/app/main.rs:10:5", [8] = "/abs/lib.rs:7:3", [10] = false, [13] = false }) do
 	local at = source.locate(buf, row)
 	check("source row " .. row, at and ("%s:%d:%d"):format(at.path, at.lnum, at.col) or false, want)
+end
+do
+	local listing = vim.api.nvim_create_buf(false, true)
+	vim.api.nvim_buf_set_lines(listing, 0, -1, false, { "\t.loc\t1 10 5", "0000000000001300 <helper>:", "\tretq" })
+	source.locate(listing, 3)
+	local reads, get_lines = 0, vim.api.nvim_buf_get_lines
+	vim.api.nvim_buf_get_lines = function(...)
+		reads = reads + 1
+		return get_lines(...)
+	end
+	local at = source.locate(listing, 3)
+	vim.api.nvim_buf_get_lines = get_lines
+	check("no source lines without .file", at == nil and reads, 0)
 end
 
 local code = vim.api.nvim_create_buf(false, true)
@@ -396,6 +431,83 @@ do
 		arm = {
 			text = { "add:", "// %bb.0:", "\tadd\tw0, w1, w0", "\tret" },
 			folds = { "1-4 add  2 insns" },
+		},
+		-- clang -O2, shortened.
+		hexnames = {
+			text = {
+				"deadbeef:                               # @deadbeef",
+				"# %bb.0:",
+				"\tretq",
+				"cafebabe:                               # @cafebabe",
+				"\tjmp\tdeadbeef",
+			},
+			folds = { "1-3 deadbeef  1 insn", "4-5 cafebabe  1 insn" },
+		},
+		-- GNU objdump --no-show-raw-insn.
+		wide = {
+			text = { "0000000140001090 <main>:", "140001090:\tpush   %rbp", "140001091:\tret" },
+			folds = { "1-3 main  2 insns" },
+		},
+		-- llvm-objdump of `helper` and part of `pick` in an object file and of `main` there, with a relocation as `-r` adds.
+		disassembly = {
+			text = {
+				"",
+				"/src/s.o:\tfile format elf64-x86-64",
+				"",
+				"Disassembly of section .text:",
+				"",
+				"0000000000000000 <helper>:",
+				"       0:      \tleal\t(,%rdi,8), %eax",
+				"       7:      \tsubl\t%edi, %eax",
+				"       9:      \taddl\t$0x3, %eax",
+				"       c:      \tretq",
+				"       d:      \tnopl\t(%rax)",
+				"",
+				"00000000000000a0 <pick>:",
+				"      a0:      \txorl\t%eax, %eax",
+				"      a2:      \ttestl\t%edx, %edx",
+				"      a4:      \tje\t0xa9 <pick+0x9>",
+				"\t\t\ta5: R_X86_64_PLT32\tputs-0x4",
+				"",
+				"Disassembly of section .text.startup:",
+				"",
+				"0000000000000000 <main>:",
+				"       0:      \tpushq\t%rbp",
+				"       1:      \tmovd\t%edi, %xmm6",
+			},
+			folds = { "6-12 helper  5 insns", "13-18 pick  3 insns", "21-23 main  2 insns" },
+		},
+		archive = {
+			text = {
+				"",
+				"lib.a(a1.o):\tfile format elf64-x86-64",
+				"",
+				"Disassembly of section .text:",
+				"",
+				"0000000000000000 <a>:",
+				"       0:      \tleal\t0x1(%rdi), %eax",
+				"       3:      \tretq",
+				"",
+				"lib.a(b1.o):\tfile format elf64-x86-64",
+				"",
+				"Disassembly of section .text:",
+				"",
+				"0000000000000000 <b>:",
+				"       0:      \tleal\t0x2(%rdi), %eax",
+				"       3:      \tretq",
+			},
+			folds = { "6-9 a  2 insns", "14-16 b  2 insns" },
+		},
+		-- GNU objdump with bytes, one instruction on two lines, and addresses that leave no margin.
+		bytes = {
+			text = {
+				"0000000140001090 <main>:",
+				"140001090:\t55                   \tpush   %rbp",
+				"1400010ad:\t66 0f 6f 15 8b 0f 00 \tmovdqa 0xf8b(%rip),%xmm2        # 140002040 <x>",
+				"1400010b4:\t00 ",
+				"1400010b5:\tc3                   \tret",
+			},
+			folds = { "1-5 main  3 insns" },
 		},
 		data = {
 			text = { '\t.file\t"d.c"', "\t.data", "table:", "\t.long\t1", "\t.long\t2" },
@@ -824,6 +936,177 @@ for row, want in pairs({
 	check("aarch64 label row " .. row, labels.target(branches, row, 1) or false, want)
 end
 
+for _, line in ipairs({ "Disassembly of section .text:", "t.o:\tfile format elf64-x86-64" }) do
+	check("no instruction in " .. line, asm.parse(line), nil)
+end
+
+for line, want in pairs({
+	["00000000000142d0 <demo::main>:"] = "demo::main",
+	["0000000000015900 <core::ptr::drop_in_place::<(alloc::string::String, u64)>>:"] = "core::ptr::drop_in_place::<(alloc::string::String, u64)>",
+	["ffffffff81001300 <helper>:"] = "helper",
+	["Disassembly of section .text:"] = false,
+	["/path/to/t:\tfile format elf64-x86-64"] = false,
+	["t:\tfile format elf64-x86-64"] = false,
+	["t:     file format elf64-x86-64"] = false,
+	["   142d0:      \tpushq\t%r15"] = false,
+	["       a:      \tretq"] = false,
+	["40001300:      \tleal\t(,%rdi,8), %eax"] = false,
+	["140001300:\tc3                   \tret"] = false,
+	["deadbeef:"] = "deadbeef",
+	["deadbeef:                               # @deadbeef"] = "deadbeef",
+	["deadbeef:                               // @deadbeef"] = "deadbeef",
+	["deadbeef0:\t# comment"] = "deadbeef0",
+	["cafebabe: ; comment"] = "cafebabe",
+	["feedface:  // comment"] = "feedface",
+	["facefeed: ret"] = "facefeed",
+	["facefeed:\tret"] = "facefeed",
+	["facefeed:\tdb 10\t; ten"] = "facefeed",
+	["1:\tdec\t%eax"] = "1",
+	["Disassembly:"] = "Disassembly",
+}) do
+	check("name " .. line, labels.name(line) or false, want)
+end
+
+-- Real llvm-objdump output, shortened: a linked program, where `pick` has a second function of the same name behind it.
+local linked = buffer([[
+
+s:	file format elf64-x86-64
+
+Disassembly of section .plt:
+
+0000000000001030 <puts@plt>:
+    1030:      	jmpq	*0x2fca(%rip)           # 0x4000 <_GLOBAL_OFFSET_TABLE_+0x18>
+
+Disassembly of section .text:
+
+0000000000001300 <helper>:
+    1300:      	leal	(,%rdi,8), %eax
+    130c:      	retq
+
+0000000000001310 <pick>:
+    1310:      	subq	$0x18, %rsp
+    1317:      	ja	0x1080 <pick.cold>
+    133d:      	callq	0x1300 <helper>
+    1346:      	addq	$0x18, %rsp
+    135b:      	callq	0x1030 <puts@plt>
+    13a4:      	je	0x1346 <pick+0x36>
+
+00000000000013b0 <pick>:
+    13b0:      	leaq	-0xb7(%rip), %rdi      # 0x1300 <helper>
+    13b7:      	leaq	-0x78(%rip), %rdi      # 0x1346 <pick+0x36>
+    13be:      	jmp	0x13b7 <pick+0x7>
+    13c0:	e8 eb ff ff ff       	call   13b0 <pick>
+    13c5:	74 f7                	je     13be <pick+0xe>
+    13c7:      	pushq	%rbx]])
+for row, want in pairs({
+	[7] = false,
+	[17] = false,
+	[18] = 11,
+	[20] = 6,
+	[21] = 19,
+	[24] = 11,
+	[25] = false,
+	[26] = 25,
+	[27] = 23,
+	[28] = 26,
+	[29] = false,
+	[23] = false,
+}) do
+	check("address row " .. row, labels.target(linked, row, 1) or false, want)
+end
+
+-- An AArch64 object file: every section starts at zero.
+local sections = buffer([[
+
+arm.o:	file format elf64-littleaarch64
+
+Disassembly of section .text.f:
+
+0000000000000000 <f>:
+       0:      	adrp	x8, 0x0 <f>
+       4:      	tbz	w8, #0x3, 0xc <f+0xc>
+       8:      	ret
+       c:      	ret
+
+Disassembly of section .text.g:
+
+0000000000000000 <g>:
+       0:      	b.hs	0x8 <g+0x8>
+       4:      	bl	0x0 <g>
+       8:      	b	0x10 <g+0x10>
+       c:      	bl	0xc <g+0xc>]])
+for row, want in pairs({ [7] = false, [8] = 10, [15] = 17, [16] = 14, [17] = false, [18] = false }) do
+	check("object file row " .. row, labels.target(sections, row, 1) or false, want)
+end
+check("a placeholder on AArch64", select(2, labels.target(sections, 18, 1)), true)
+check("no placeholder", select(2, labels.target(sections, 16, 1)), nil)
+
+-- gcc -Os, for `one` that ends with a call to a function elsewhere, and g++ -O2 with a call that ends its section.
+local unlinked = buffer([[
+
+os.o:	file format elf64-x86-64
+
+Disassembly of section .text:
+
+0000000000000000 <one>:
+       0:      	incl	%edi
+       2:      	jmp	0x7 <two>
+
+0000000000000007 <two>:
+       7:      	callq	0xc <two+0x5>
+       c:      	retq
+
+Disassembly of section .text.unlikely:
+
+0000000000000000 <main.cold>:
+       0:      	jmp	0x0 <main.cold>
+       2:      	callq	0x7 <main.cold+0x7>]])
+for _, row in ipairs({ 8, 11, 17, 18 }) do
+	local target, placeholder = labels.target(unlinked, row, 1)
+	check("placeholder row " .. row, tostring(target) .. tostring(placeholder), "niltrue")
+end
+
+-- Two sections of a static program as GNU objdump prints them: the names can count from a symbol of another section.
+local other = buffer([[
+Disassembly of section .plt:
+
+0000000000401020 <.plt>:
+  401020:	push   0xa7fca(%rip)        # 4a8ff0 <_GLOBAL_OFFSET_TABLE_+0x8>
+  401028:	jmp    *0xa7fca(%rip)        # 4a8ff8 <_GLOBAL_OFFSET_TABLE_+0x10>
+
+Disassembly of section .text:
+
+0000000000402f10 <main>:
+  402f10:	call   401028 <_init+0x28>
+  402f15:	jmp    401020 <_init+0x20>
+  402f1a:	call   401020 <helper>
+  402f1f:	ret]])
+for row, want in pairs({ [10] = 5, [11] = 3, [12] = false }) do
+	check("other section row " .. row, labels.target(other, row, 1) or false, want)
+end
+
+for format, want in pairs({
+	["elf64-x86-64"] = false,
+	["elf32-i386"] = false,
+	["elf32-x86-64"] = false,
+	["elf32-iamcu"] = false,
+	["coff-x86-64"] = false,
+	["coff-i386"] = false,
+	["pe-x86-64"] = false,
+	["pei-i386"] = false,
+	["mach-o 64-bit x86-64"] = false,
+	["mach-o 32-bit i386"] = false,
+	["binary"] = false,
+	["elf64-littleaarch64"] = "uops.info has no ARM measurements",
+	["mach-o arm64"] = "uops.info has no ARM measurements",
+	["elf64-littleriscv"] = "uops.info has no measurements for elf64-littleriscv",
+	["elf64-powerpcle"] = "uops.info has no measurements for elf64-powerpcle",
+	["wasm"] = "uops.info has no measurements for wasm",
+}) do
+	local listing = buffer(("\n/%s.o:\tfile format %s\n\n       0:      \tret"):format(("d/"):rep(150), format))
+	check("format " .. format, arm.untimed(listing) or false, want)
+end
+
 local uops = require("uops")
 for name, case in pairs({ aarch64 = { aarch64, false }, intel = { intel, true } }) do
 	vim.b[case[1]].uops_inline = true
@@ -873,6 +1156,23 @@ check("aarch64 fetches nothing", fetched, 0)
 
 local x86_file = open_file(intel)
 check("x86 file fetches the tables", fetched, 2)
+local riscv_file =
+	open_file(buffer("t.o:\tfile format elf64-littleriscv\n\n0000000000000000 <f>:\n      16:      \tret"))
+vim.api.nvim_win_set_cursor(0, { 4, 0 })
+uops.hover()
+check("RISC-V hover", shown, "uops.info has no measurements for elf64-littleriscv")
+check("RISC-V file is not drawn", provider.on_win(nil, nil, riscv_file), false)
+warned = {}
+uops.inline(true)
+check("RISC-V inline", table.concat(warned), "uops: uops.info has no measurements for elf64-littleriscv")
+
+local unlinked_file = open_file(unlinked)
+vim.api.nvim_win_set_cursor(0, { 8, 0 })
+warned = {}
+uops.definition()
+check("placeholder", table.concat(warned):find("^uops: no jump, the address is this line or the next") ~= nil, true)
+check("placeholder keeps the cursor", vim.fn.line("."), 8)
+vim.api.nvim_buf_delete(unlinked_file, {})
 check("x86 file is drawn", provider.on_win(nil, nil, x86_file), true)
 check("aarch64 file is not drawn", provider.on_win(nil, nil, arm_file), false)
 
@@ -1413,6 +1713,181 @@ else
 	check("cargo error", entry and ("%s:%d"):format(vim.api.nvim_buf_get_name(entry.bufnr), entry.lnum), crate .. ":2")
 end
 
+if vim.fn.executable("cc") == 0 or vim.fn.executable("llvm-objdump") == 0 then
+	skip("llvm-objdump")
+else
+	local code = write(
+		"tool.c",
+		[[int one(int a) {
+	return a * 3;
+}
+int shared;
+int main(int n, char **v) {
+	__sync_fetch_and_add(&shared, 1);
+	return one(n);
+}]]
+	)
+	local binary = vim.fs.joinpath(tmp, "my tool")
+	local function compile(...)
+		local result = vim.system({ "cc", "-O2", "-fno-inline", "-o", binary, code, ... }):wait()
+		assert(result.code == 0, result.stderr)
+	end
+	compile()
+	local spawned, spawn, last = 0, vim.system, nil
+	vim.system = function(cmd, ...)
+		spawned, last = spawned + 1, table.concat(cmd, " ")
+		return spawn(cmd, ...)
+	end
+	local function disassemble(path, names)
+		vim.cmd("silent only | hide edit " .. vim.fn.fnameescape(c))
+		warned = {}
+		vim.cmd("Uops asm " .. path:gsub(" ", "\\ ") .. " " .. (names or ""))
+		vim.wait(20000, function()
+			return vim.api.nvim_buf_get_name(0) ~= c
+				or (warned[#warned] or "uops: disassembling…") ~= "uops: disassembling…"
+		end, 5)
+		vim.wait(20)
+		return vim.api.nvim_buf_get_name(0)
+	end
+	local function functions()
+		return vim.iter(tree.functions(0))
+			:map(function(fn)
+				return fn.name
+			end)
+			:totable()
+	end
+
+	local whole = disassemble(binary)
+	check("binary opens", vim.startswith(whole, build.dir) and vim.bo.filetype, "asm")
+	check("binary is attached", vim.b.uops_inline, true)
+	check("binary functions", vim.list_contains(functions(), "one") and vim.list_contains(functions(), "main"), true)
+	check("binary opens at the top", vim.fn.line("."), 1)
+	check("binary is folded", vim.fn.foldclosed(tree.functions(0)[1].first), tree.functions(0)[1].first)
+	check("lock is on the line of its instruction", vim.fn.search([[^\s\+\x\+:\s\+lock \+addl\t]], "nw") > 0, true)
+	check("disassembler runs", spawned, 1)
+	check("disassembler demangles", last, "llvm-objdump -d --no-show-raw-insn --demangle " .. binary)
+	vim.cmd("bwipeout!")
+	check("same file for an unchanged binary", disassemble(binary), whole)
+	check("no second run for an unchanged binary", spawned .. #warned, "10")
+
+	for label, change in pairs({ emptied = { "" }, edited = { "changed" } }) do
+		vim.api.nvim_buf_set_lines(0, 0, label == "emptied" and -1 or 1, false, change)
+		vim.cmd("silent write")
+		spawned = 0
+		check(label .. " and saved output is the same file", disassemble(binary), whole)
+		check(label .. " and saved output is made again", spawned, 1)
+		check(label .. " text is gone", #functions() > 2 and vim.fn.getline(1), "")
+	end
+	local stat = assert(vim.uv.fs_stat(binary))
+	vim.fn.writefile({}, whole)
+	vim.uv.fs_utime(whole, stat.mtime.sec, stat.mtime.sec)
+	spawned = 0
+	disassemble(binary)
+	check("an empty output is made again", spawned, 1)
+
+	disassemble(binary, "one main")
+	check("named functions", table.concat(functions(), " "), "main one")
+	check("cursor on the first name", vim.fn.getline("."):match("<(.*)>:$"), "one")
+	check("which is open", vim.fn.foldclosed("."), -1)
+	check("the other is closed", vim.fn.foldclosed(6), 6)
+	local row = vim.fn.line(".")
+	vim.cmd("normal! zM")
+	vim.fn.search("one>$")
+	uops.definition()
+	check("jump by address", vim.fn.line(".") .. " " .. vim.fn.foldclosed("."), row .. " -1")
+
+	uops.setup({ demangle = false })
+	check("mangled names are another file", disassemble(binary) ~= whole, true)
+	check("no demangling", last, "llvm-objdump -d --no-show-raw-insn " .. binary)
+	uops.setup({ demangle = true })
+	disassemble(binary, "one a,b")
+	check("names with a comma", last:find("--disassemble-symbols=one --disassemble=a,b", 1, true) ~= nil, true)
+
+	disassemble(binary, "nope one")
+	check(
+		"one of two names missing",
+		table.concat(functions(), " ") .. warned[2],
+		"oneuops: no function named nope in my tool"
+	)
+	for args, want in pairs({
+		[{ binary, "nope" }] = "uops: no function named nope in my tool",
+		[{ code:gsub("c$", "txt") }] = "uops: '"
+			.. tmp
+			.. "/tool.txt': The file was not recognized as a valid object file",
+	}) do
+		write("tool.txt", "text")
+		check("failure stays " .. want, disassemble(args[1], args[2]), c)
+		check(want, warned[2], want)
+		check("one line " .. want, #warned .. #vim.api.nvim_list_wins(), "21")
+	end
+
+	spawned = 0
+	compile()
+	check("a rebuilt binary gets another file", disassemble(binary) ~= whole, true)
+	check("a rebuilt binary is disassembled", spawned, 2)
+
+	local limit = build.limit
+	build.limit = 1000
+	compile()
+	check("too large opens nothing", disassemble(binary), c)
+	check("too large", warned[2]:find("^uops: the disassembly of my tool is over .* name the functions") ~= nil, true)
+	check("too large leaves no file", #vim.fn.glob(build.dir .. "/*.part", false, true), 0)
+	check("a function of a large binary", vim.startswith(disassemble(binary, "one"), build.dir), true)
+	vim.system = function(_, ...)
+		return spawn({ "yes" }, ...)
+	end
+	disassemble(binary)
+	check("a disassembler that never ends is stopped", (warned[2] or ""):find("is over", 1, true) ~= nil, true)
+	check(
+		"the message has the path as typed",
+		vim.endswith(warned[2] or "", ":Uops asm " .. binary:gsub(" ", "\\ ") .. " NAME"),
+		true
+	)
+	build.limit = limit
+
+	-- The disassembler's output arrives in pieces, here cut after a `lock` and in the middle of a line.
+	vim.system = function(_, ...)
+		local pieces =
+			[[printf '\nx:\tfile format elf64-x86-64\n\n0000000000000000 <url=%s>:\n   0:\tlock\n' "$DEBUGINFOD_URLS"
+			sleep 0.1; printf '   1:\tdecq\t(%%rax)\n   4:\tre'; sleep 0.1; printf 'tq\n   5:\tlock\n   6:\tincq\t(%%rax)\n']]
+		return spawn({ "/bin/sh", "-c", pieces }, ...)
+	end
+	compile()
+	local servers = vim.env.DEBUGINFOD_URLS
+	vim.env.DEBUGINFOD_URLS = "https://example.org"
+	disassemble(binary)
+	vim.env.DEBUGINFOD_URLS = servers
+	check(
+		"output in pieces, without a debuginfod server",
+		table.concat(vim.api.nvim_buf_get_lines(0, 3, -1, false), "\n"),
+		"0000000000000000 <url=>:\n   0:\tlock decq\t(%rax)\n   4:\tretq\n   5:\tlock incq\t(%rax)"
+	)
+	vim.system = spawn
+
+	local executable = vim.fn.executable
+	vim.fn.executable = function()
+		return 0
+	end
+	disassemble(binary, "main one")
+	vim.fn.executable = executable
+	check("no llvm-objdump", table.concat(warned, "\n"), "uops: llvm-objdump not found")
+end
+
+for _, path in ipairs({
+	"./missing",
+	".missing",
+	"~missing",
+	"/missing",
+	"~/missing/file",
+	tmp .. "/missing",
+	"missing/file",
+}) do
+	vim.cmd("silent only | hide edit " .. vim.fn.fnameescape(c))
+	warned = {}
+	vim.cmd("Uops asm " .. path)
+	check("no file " .. path, table.concat(warned, "\n"), "uops: no such file: " .. path)
+end
+
 -- Shell scripts in place of the compiler, to make it fail on purpose. They are not files: /tmp can be `noexec`.
 local command, script, cwd = build.command, nil, nil
 build.command = function(_, _, out)
@@ -1587,7 +2062,7 @@ check("unsaved changes are kept", vim.bo[vim.fn.bufnr(c)].modified, true)
 vim.bo[vim.fn.bufnr(c)].modified = false
 
 -- A second Neovim, because keys are only typed there: a build that ends in insert mode waits for normal mode.
-local typing = vim.fn.jobstart({ vim.v.progpath, "--clean", "--embed", "--headless" }, { rpc = true })
+local typing = vim.fn.jobstart({ vim.v.progpath, "--clean", "-n", "--embed", "--headless" }, { rpc = true })
 local function child(code, ...)
 	return vim.rpcrequest(typing, "nvim_exec_lua", code, { ... })
 end

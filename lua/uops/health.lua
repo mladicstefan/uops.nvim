@@ -47,6 +47,11 @@ function M.check()
 	else
 		health.warn("rustfilt not found: Rust names stay mangled", "cargo install rustfilt")
 	end
+	if vim.fn.executable("llvm-objdump") == 1 then
+		health.ok("llvm-objdump found")
+	else
+		health.warn("llvm-objdump not found: `:Uops asm` cannot open compiled files", "Install LLVM")
+	end
 
 	health.start("uops: definitions")
 	if vim.fn.executable("asm-lsp") == 0 then
