@@ -11,7 +11,8 @@ local function labels(buf)
 			local first = line:byte(1)
 			-- A label starts in column one; skipping indented lines keeps the scan fast on very large files.
 			if first and first ~= 9 and first ~= 32 then
-				local name = line:gsub("%s+[#;].*$", ""):match("^(%S.-):%s*$") or line:match("^([%w_.$@]+):")
+				local text = line:find("//", 1, true) and line:gsub("%s*//.*$", "") or line
+				local name = text:gsub("%s+[#;].*$", ""):match("^(%S.-):%s*$") or line:match("^([%w_.$@]+):")
 				if name and not entry.rows[name] then
 					entry.rows[name] = row
 				end
@@ -28,7 +29,9 @@ function M.target(buf, row, col)
 	for name, at in pairs(labels(buf)) do
 		local from, to = line:find(name, 1, true)
 		while from and at ~= row do
-			local bounded = not (line:sub(from - 1, from - 1) .. line:sub(to + 1, to + 1)):find("[%w_.$:]")
+			-- An AArch64 relocation such as `:lo12:` is not part of the name, unlike the `main::` of a path.
+			local before = line:sub(1, from - 1):gsub("([^%w_.$:]):[%w_]+:$", "%1")
+			local bounded = not (before:sub(-1) .. line:sub(to + 1, to + 1)):find("[%w_.$:]")
 			local hit = col >= from and col <= to
 			if bounded and ((hit and not under) or (hit == under and to - from >= span)) then
 				best, span, under = at, to - from + 1, hit

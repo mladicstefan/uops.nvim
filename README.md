@@ -30,7 +30,7 @@ The same goes for `movzbl` (`movzx` from 8-bit to 32-bit), `jne` (another name f
 `cltq` (another name for `cdqe`).
 
 Made for reading compiler output such as `rustc --emit asm`, `gcc -S` and `clang -S`, including
-output with demangled symbol names.
+output with demangled symbol names. AArch64 output works too, without the timings.
 
 ## What it does
 
@@ -208,7 +208,20 @@ microarchitecture you care about.
 
 ## Limits
 
-- x86 and x86-64 only, because that is what uops.info measures.
+- Timings are for x86 and x86-64 only, because that is what uops.info measures. In an AArch64 file
+  the source lines, the label jumps and the language server's part of the hover work; the hover
+  says there are no measurements and no inline timings are drawn.
+- A file counts as AArch64 when its first 2,000 lines hold an AArch64 disassembly header, an
+  `.arch armv8` or `armv9` directive, or the `// %bb.` comments clang writes for AArch64. Otherwise
+  lines with AArch64 registers are weighed against lines with x86 registers or x86 instructions
+  such as `call`, and one line is enough when nothing speaks for x86. A snippet with neither, such
+  as a lone `ret`, is taken for x86.
+- Not recognised as AArch64: Go assembly, upper-case register names, and hand-written files that
+  hide the registers behind macros (`#define z x0`). RISC-V files, whose registers are also named
+  `x0`-`x31`, can be taken for AArch64. 32-bit ARM is not supported.
+- asm-lsp describes the instruction set named in its config. For AArch64 definitions set
+  `instruction_set = "arm64"` in a `.asm-lsp.toml` in the project; with `"x86-64"` it explains the
+  x86 instruction of the same name.
 - A CPU that uops.info has not measured is mapped to the closest measured core where one exists,
   for example Raptor Lake to Alder Lake. Unknown CPUs need `uarch`.
 - x87, gather and APX instructions are not supported.

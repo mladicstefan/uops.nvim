@@ -71,7 +71,8 @@ function M.detect()
 	local family, model, stepping = tonumber(field("cpu family")), tonumber(field("model")), tonumber(field("stepping"))
 	return {
 		name = field("model name"),
-		id = ("%s family %s model %s"):format(field("vendor_id"), family, model),
+		-- ARM kernels print no vendor_id; a nil id makes callers say "not x86 Linux".
+		id = field("vendor_id") and ("%s family %s model %s"):format(field("vendor_id"), family, model),
 		archs = family and model and M.resolve(field("vendor_id"), family, model, stepping or 0),
 	}
 end
