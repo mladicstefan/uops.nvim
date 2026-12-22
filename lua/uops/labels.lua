@@ -29,16 +29,19 @@ local function labels(buf)
 	local tick = vim.api.nvim_buf_get_changedtick(buf)
 	local entry = cache[buf]
 	if not entry or entry.tick ~= tick then
-		entry = { tick = tick, rows = {} }
+		entry = { tick = tick, rows = {}, repeated = {} }
 		for row, line in ipairs(vim.api.nvim_buf_get_lines(buf, 0, -1, false)) do
 			local name = M.name(line)
 			if name and not entry.rows[name] then
 				entry.rows[name] = row
+			elseif name then
+				entry.repeated[name] = entry.repeated[name] or { entry.rows[name] }
+				table.insert(entry.repeated[name], row)
 			end
 		end
 		cache[buf] = entry
 	end
-	return entry.rows
+	return entry.rows, entry.repeated
 end
 
 -- Whether one address, in hexadecimal without leading zeros, is lower than another. A number cannot hold 64 bits.
@@ -153,28 +156,40 @@ function M.target(buf, row, col)
 	return best
 end
 
---- The longest label named in `text`, and its row. Unlike `target` this takes no longer in a file with many labels.
+--- The rows that define `name`, or nil. Demangled names can be the same for several functions.
+function M.rows(buf, name)
+	local rows, repeated = labels(buf)
+	return repeated[name] or rows[name] and { rows[name] }
+end
+
+--- The longest label named in the operands `text`. A name inside `<…>`, `{…}` or `(…)` is part of a longer one.
 function M.named(buf, text)
-	local rows, ends, best = labels(buf), {}, nil
+	local rows = labels(buf)
 	-- An AArch64 relocation such as `:lo12:` is not part of the name.
 	text = (" " .. text):gsub("([^%w_.$:]):[%w_]+:", "%1")
-	for at = #text, 1, -1 do
-		if not text:find("^[%w_.$:]", at + 1) then
-			ends[#ends + 1] = at
+	local starts, ends, depth = {}, { #text }, 0
+	for at, char, to in text:gmatch("()([%w_.$:<>{}()])[%w_.$:]*()") do
+		local open, close = char:find("[<{(]"), char:find("[>})]")
+		-- shortcut: 64 places a name can start or end; a line with more of them is data.
+		if #starts + #ends > 64 then
+			break
+		elseif depth == 0 and not text:find("^[%w_.$:>})]", at - 1) then
+			starts[#starts + 1] = at
+		end
+		depth = math.max(depth + (open and 1 or 0) - (close and 1 or 0), 0)
+		if depth == 0 and not text:find("^[<{]", to) then
+			ends[#ends + 1] = to - 1
 		end
 	end
-	for from = 1, #text do
-		if from == 1 or not text:find("^[%w_.$:]", from - 1) then
-			for _, to in ipairs(ends) do
-				if to - from + 1 <= #(best or "") then
-					break
-				elseif rows[text:sub(from, to)] then
-					best = text:sub(from, to)
-				end
+	local best
+	for _, from in ipairs(starts) do
+		for _, to in ipairs(ends) do
+			if to - from + 1 > #(best or "") and rows[text:sub(from, to)] then
+				best = text:sub(from, to)
 			end
 		end
 	end
-	return best, rows[best]
+	return best
 end
 
 function M.jump(buf, row, col)

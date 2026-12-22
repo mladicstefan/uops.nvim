@@ -321,11 +321,11 @@ knows, tells the model to use nothing else for these facts and to say when somet
 | Part | Why it is there |
 |------|-----------------|
 | CPU and microarchitecture | Timings are only true for one CPU. |
-| Syntax and operand order | AT&T and Intel put the destination at opposite ends. |
+| Syntax and operand order | AT&T and Intel put the destination at opposite ends. The registers show which it is, in the lines or at the start of the file. |
 | The lines, numbered, with the source line in front of the instructions it became | The reply can name lines, and the model does not have to work out what the code was. |
 | Each instruction form once, with its uops.info name and timings | The numbers are measured. A form without a measurement is listed as such. |
 | The language server's definition of each mnemonic | What `K` shows. Those that take longer than 3 seconds are listed as missing. |
-| Labels and called functions, with their line, or "not defined in this file" | The model knows what it cannot see. |
+| Labels, called functions and other symbols, with their line, or "not defined in this file" | The model knows what it cannot see. A name that several functions share, as in demangled code, is listed as ambiguous with all its lines. |
 
 This makes wrong answers less likely, not impossible.
 
@@ -335,16 +335,40 @@ function of a small Rust program, 1,018 instructions, comes to about 140,000 byt
 
 ### What leaves your machine
 
-`:Uops ai` sends the selected assembly, the source lines it maps to and the names of the source files
-to the configured command; with the default, `claude`, they go to Anthropic. Source text is read only
-from files in the project: the nearest directory with a `Cargo.toml` or `.git` above the assembly
-file, or above the source file when `:Uops asm` built it. For other files, such as the standard
-library, only the name and line number are sent. A home directory with a `.git` does not count as a
-project.
+`:Uops ai` sends the prompt to the configured command; with the default, `claude`, it goes to
+Anthropic. The prompt holds what the table above lists, including the selected assembly, the source
+lines it maps to, the paths of the source files and the name of your CPU.
+
+Source text is read only from files in the project: the nearest directory with a `Cargo.toml` or
+`.git` above the assembly file, or above the source file when `:Uops asm` built it. For other files,
+such as the standard library, only the path and line number are sent, and so for hidden files and
+directories such as `.env`. A relative path in the assembly means the directory of the assembly file.
+A home directory with a `.git` does not count as a project.
+
+Claude Code adds its own part to the request. With the default command, version 2.1.354 on Linux
+added:
+
+- its own system prompt, version number and the name of the model
+- the e-mail address and ID of your Claude account, an ID for this device and one for the session
+- the platform, the operating system version, your shell and today's date
+- the path of the directory the command runs in, which contains your login name, and whether that
+  is in a Git repository
+
+It added no files, no Git status or user name, no `CLAUDE.md` and no tools. The plugin sees to that by
+running the command in an empty directory, `stdpath("cache")/uops-ai`, and with these environment
+variables:
+
+| Variable | Without it |
+|----------|------------|
+| `CLAUDE_CODE_DISABLE_ATTACHMENTS=1` | Claude Code replaces `@path` in a prompt with the contents of that file or directory. Assembly is full of `@`, and a comment can name any file you can read. |
+| `CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1` | It sends the Git user name, branch, status and recent commits if your home directory is a repository. |
+
+Another version may differ.
 
 ### Commands
 
-The command runs directly, without a shell, in Neovim's current directory. The prompt goes to its
+The command runs directly, without a shell, in the empty directory `stdpath("cache")/uops-ai`. It
+ends with the reply window or with Neovim, unless Neovim itself is killed with `SIGKILL`. The prompt goes to its
 standard input:
 
 ```lua
@@ -378,7 +402,14 @@ ai_command = {
 
 For `claude`, `--tools ""` removes the built-in tools and `--strict-mcp-config` the MCP servers.
 `--safe-mode` and `--setting-sources user` keep a cloned project's own Claude settings from running
-hooks or sending the request elsewhere. Both commands print the reply in one piece when it is
+hooks or sending the request elsewhere.
+
+Any tool may treat something in the prompt as its own syntax, as Claude Code does with `@path`, so
+check that before you use another one. `pi` 1.5.0 sent `@path` in the prompt as plain text, on
+standard input and with `{prompt}`. Only an argument that starts with `@` is a file to it, so with
+`{prompt}` do not begin your instruction with one. It also sends the path of the directory it runs in.
+
+Both commands print the reply in one piece when it is
 complete, so the window says that it is waiting until then.
 
 Ollama reads standard input as well: `ai_command = { "ollama", "run", "MODEL" }`. This one has not

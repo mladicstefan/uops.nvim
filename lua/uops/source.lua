@@ -2,6 +2,10 @@ local asm = require("uops.asm")
 
 local M = {}
 
+-- Bytes of one source file read for the prompt.
+-- shortcut: lines beyond this are named without their text; raise it for larger sources.
+M.limit = 2 ^ 24
+
 local cache = {}
 
 -- Compilers write `é` as `\303\251` and `"` as `\"`; the latter becomes a NUL until the quoted strings are split.
@@ -40,6 +44,17 @@ local function files(buf)
 	return entry.paths
 end
 
+-- A relative path means the directory of the assembly file. It stays relative when nothing is there, which leaves it to
+-- the current directory.
+local function beside(buf, path)
+	local anchor = vim.b[buf].uops_source or vim.api.nvim_buf_get_name(buf)
+	if path and path:sub(1, 1) ~= "/" and anchor ~= "" then
+		local near = normalize(vim.fs.joinpath(vim.fs.dirname(anchor), path))
+		return vim.uv.fs_stat(near) and near or path
+	end
+	return path
+end
+
 function M.locate(buf, row)
 	if not next(files(buf)) then
 		return
@@ -48,7 +63,7 @@ function M.locate(buf, row)
 		local line = vim.api.nvim_buf_get_lines(buf, at - 1, at, false)[1]
 		local id, lnum, col = line:match("^%s*%.loc%s+(%d+)%s+(%d+)%s*(%d*)")
 		if id then
-			local path = files(buf)[tonumber(id)]
+			local path = beside(buf, files(buf)[tonumber(id)])
 			return path and lnum ~= "0" and { path = path, lnum = tonumber(lnum), col = tonumber(col) or 0 } or nil
 		elseif line:find("^%s*%.cfi_endproc") then
 			return
@@ -99,7 +114,8 @@ function M.describe(buf, row)
 end
 
 --- The rows from `first` to `last` where the source line changes: `[row] = { place, text }`, no `place` where there is
---- none. The assembly can name any file, so text is read only inside the project that `anchor` belongs to.
+--- none. The assembly can name any file, so text is read only inside the project that `anchor` belongs to, and there not
+--- from hidden files or directories such as `.env` and `.git`.
 function M.origins(buf, first, last, anchor)
 	local root = anchor ~= "" and vim.fs.root(anchor, { { "Cargo.toml", ".git" } })
 	root = root and vim.uv.fs_realpath(root)
@@ -109,17 +125,30 @@ function M.origins(buf, first, last, anchor)
 		root = nil
 	end
 	local texts = {}
-	local function text(at)
-		if not texts[at.path] then
-			local real = root and vim.uv.fs_realpath(at.path)
-			local inside = real and vim.fs.relpath(root, real) and vim.uv.fs_stat(real).type == "file"
-			local file = inside and io.open(real)
-			texts[at.path] = file and vim.split(file:read("*a"), "\n", { plain = true }) or {}
+	local function read(path)
+		local real = root and path:sub(1, 1) == "/" and vim.uv.fs_realpath(path)
+		local inside = real and vim.fs.relpath(root, real)
+		if inside and not ("/" .. inside):find("/.", 1, true) and vim.uv.fs_stat(real).type == "file" then
+			local file = io.open(real)
+			local body = file and file:read(M.limit) or ""
 			if file then
 				file:close()
 			end
+			return #body < M.limit and body .. "\n" or body
 		end
-		local line = texts[at.path][at.lnum]
+		return ""
+	end
+	local function text(at)
+		local entry = texts[at.path] or { body = read(at.path), next = 1 }
+		texts[at.path] = entry
+		while #entry < at.lnum do
+			local stop = entry.body:find("\n", entry.next, true)
+			if not stop then
+				break
+			end
+			entry[#entry + 1], entry.next = entry.body:sub(entry.next, stop - 1), stop + 1
+		end
+		local line = entry[at.lnum]
 		return line and vim.trim((line:gsub("%c", " ")))
 	end
 	local origins, at, shown = {}, M.locate(buf, first), nil
@@ -127,9 +156,9 @@ function M.origins(buf, first, last, anchor)
 		local row = first + i - 1
 		if line:find("^%s*%.loc%s") or line:find("^%s*%.cfi_endproc") then
 			at = M.locate(buf, row)
-		elseif asm.parse(line) then
+		else
 			local place = at and ("%s:%d"):format(vim.fn.fnamemodify(at.path, ":~:."):gsub("%c", " "), at.lnum) or nil
-			if place ~= shown then
+			if place ~= shown and asm.parse(line) then
 				origins[row], shown = { place = place, text = at and text(at) }, place
 			end
 		end

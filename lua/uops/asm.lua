@@ -52,6 +52,14 @@ for _, s in ipairs({ "es", "cs", "ss", "ds", "fs", "gs" }) do
 end
 M.registers = reg
 
+-- What NASM and MASM write where an instruction could be. GNU directives start with a dot.
+M.directives = {}
+local words = [[db dw dd dq dt do dy dz resb resw resd resq rest reso resy resz equ times incbin section segment
+	global extern extrn public common static default bits org align alignb struc endstruc istruc iend absolute proc endp]]
+for name in words:gmatch("%S+") do
+	M.directives[name] = true
+end
+
 local function register(name)
 	local class = reg[name]
 	return class and { kind = "reg", name = name, class = class, bits = bits[class] }
@@ -181,7 +189,30 @@ function M.parse(line)
 	if ops[1] and ops[1].mask then
 		table.insert(ops, 2, { kind = "reg", name = "k", class = "K" })
 	end
-	return { mnemonic = mnemonic, ops = ops, prefix = prefix, zero = zero, att = syntax == att }
+	return { mnemonic = mnemonic, ops = ops, prefix = prefix, zero = zero }
+end
+
+--- "att" or "intel", whichever more of the lines show; nil when neither does. Only registers count: `$` and `%` also
+--- occur in NASM's addresses and strings.
+function M.syntax(lines)
+	local att_lines, intel_lines = 0, 0
+	for _, line in ipairs(lines) do
+		-- A data table can hold many KB on each line.
+		line = line:sub(1, 200):lower():gsub("%s*//.*$", ""):gsub("%s+[#;].*$", ""):gsub("^%s*[%w_.$@?]+:", "")
+		local mnemonic, rest = line:match("^%s*(%a%w*)%s+(.*)$")
+		if mnemonic and not M.directives[mnemonic] then
+			local att_line, intel_line = false, false
+			for name in rest:gmatch("%%(%w+)") do
+				att_line = att_line or name == "rip" or reg[name] ~= nil
+			end
+			for operand in rest:gmatch("[^,]+") do
+				intel_line = intel_line or reg[vim.trim(operand)] ~= nil
+			end
+			att_lines = att_lines + (att_line and 1 or 0)
+			intel_lines = intel_lines + (intel_line and 1 or 0)
+		end
+	end
+	return att_lines > intel_lines and "att" or intel_lines > att_lines and "intel" or nil
 end
 
 return M

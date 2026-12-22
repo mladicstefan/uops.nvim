@@ -54,8 +54,10 @@ function M.check()
 	end
 
 	health.start("uops: send to AI")
-	local command = require("uops").ai_command()
-	if not command then
+	local command, problem = require("uops").ai_command()
+	if problem then
+		health.error(problem)
+	elseif not command then
 		health.info("`ai_command` is false: `:Uops ai` copies the prompt to the clipboard")
 	elseif vim.fn.executable(command[1]) == 1 then
 		health.ok(command[1] .. " found")

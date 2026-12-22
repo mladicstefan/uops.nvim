@@ -321,63 +321,96 @@ local function define(buf, list, cb)
 	if left == 0 then
 		return finish()
 	end
-	for _, entry in ipairs(list) do
+	local function ask(i)
 		vim.lsp.buf_request_all(buf, "textDocument/hover", {
 			textDocument = vim.lsp.util.make_text_document_params(buf),
-			position = { line = entry.row - 1, character = entry.column - 1 },
+			position = { line = list[i].row - 1, character = list[i].column - 1 },
 		}, function(results)
 			local text = table.concat(hover_texts(results), "\n")
 			-- asm-lsp describes the instruction set in its config, by default x86, whatever the file holds.
-			if text ~= "" and not (isarm and text:find("[x86", 1, true)) then
-				entry.text = text
+			local foreign = isarm and text:find("[x86", 1, true)
+			if text ~= "" and not foreign then
+				list[i].text = text
 			end
 			left = left - 1
-			if left == 0 then
+			if left == 0 or foreign then
 				finish()
+			elseif isarm and not done then
+				ask(i + 1)
 			end
 		end)
+	end
+	-- asm-lsp takes a tenth of a second for each mnemonic it does not know, one after the other, also when cancelled. On
+	-- AArch64 that can be most of them, so ask one at a time and stop at the first sign that it only knows x86.
+	for i = 1, isarm and 1 or #list do
+		ask(i)
 	end
 	vim.defer_fn(finish, 3000)
 end
 
-local function callee(insn, text, isarm)
+-- The name of the function or label an instruction refers to, when the operands show where the name starts and ends.
+local function symbol(insn, text, isarm)
+	local name
 	if isarm then
-		return (insn.mnemonic:find("^bl?$") or insn.mnemonic:find("^b%.")) and text or nil
-	elseif not (insn.mnemonic:find("^j") or insn.mnemonic:find("^call")) then
-		return
+		local branch = insn.mnemonic:find("^bl?$") or insn.mnemonic:find("^b%.")
+		name = branch and text or text:match("[%s%[]:[%w_]+:(.-)%]?!?$")
+	elseif (insn.mnemonic:find("^j") or insn.mnemonic:find("^call")) and (insn.ops[1] or {}).kind == "rel" then
+		name = text:gsub("^short%s+", ""):gsub("^near%s+", "")
+	else
+		local before = text:match("^%*?(.-)%(%%rip%)")
+		name = before and before:gsub("^.*[%%$]%w+,%s*", "") or text:match("%[rip %+ (.*)%]")
 	end
-	local name = insn.ops[1] and insn.ops[1].kind == "rel" and text
-		or text:match("^%*(.*@GOTPCREL%w*)%(%%rip%)$")
-		or text:match("%[rip %+ (.*@GOTPCREL%w*)%]$")
-	return name and name:gsub("@%w+$", "")
+	return name and name:gsub("@%w+$", ""):gsub("[+-]%w+$", "")
 end
 
--- What each instruction in the lines says about the syntax, the labels and the language server's part of the prompt.
+local function instruction(line)
+	-- Tested before parsing: a data line can hold thousands of operands.
+	local word = line:gsub("^%s*[%w_.$@?]+:", ""):match("^%s*(%a+)")
+	return word and not asm.directives[word:lower()] and asm.parse(line) or nil
+end
+
+local function syntax(buf, lines)
+	local found, head = asm.syntax(lines), {}
+	if found then
+		return found
+	end
+	-- A few jumps and calls show nothing; the start of the file does.
+	for top = 0, math.min(2000, vim.api.nvim_buf_line_count(buf)) - 1, 100 do
+		if vim.api.nvim_buf_get_offset(buf, top) > 2 ^ 18 then
+			break
+		end
+		vim.list_extend(head, vim.api.nvim_buf_get_lines(buf, top, top + 100, false))
+	end
+	return asm.syntax(head)
+end
+
+-- What the lines say about the syntax, the labels and the language server's part of the prompt.
 local function inspect(buf, lines, first)
 	local facts = { insns = {}, references = {}, arm = arm.detect(buf) }
 	local served = #vim.lsp.get_clients({ bufnr = buf, method = "textDocument/hover" }) > 0
 	facts.definitions = served and {} or nil
+	facts.syntax = not facts.arm and syntax(buf, lines) or nil
 	local seen, named = {}, {}
 	for i, line in ipairs(lines) do
-		local insn = asm.parse(line)
+		local insn = instruction(line)
 		if insn then
 			facts.insns[#facts.insns + 1] = insn
-			local op = insn.ops[1] or {}
-			local shown = op.kind == "reg" or op.kind == "imm" or op.width or op.base or op.index
-			facts.syntax = insn.att and "att" or facts.syntax or (shown and "intel" or nil)
 			local column = column_of(line, insn.mnemonic)
 			if served and column and not seen[insn.mnemonic] then
 				seen[insn.mnemonic] = true
 				table.insert(facts.definitions, { mnemonic = insn.mnemonic, row = first + i - 1, column = column })
 			end
-			local text = column and line:sub(column + #insn.mnemonic):gsub("%s+[#;].*$", ""):gsub("%s*//.*$", "") or ""
+			-- `#` starts an immediate on AArch64.
+			local comment = facts.arm and "%s+;.*$" or "%s+[#;].*$"
+			local text = column and line:sub(column + #insn.mnemonic):gsub(comment, ""):gsub("%s*//.*$", "") or ""
 			text = vim.trim(text)
-			local name, row = labels.named(buf, text)
-			name = name or callee(insn, text, facts.arm)
+			local name = symbol(insn, text, facts.arm)
+			name = vim.trim(name or labels.named(buf, text) or "")
+			local rows = labels.rows(buf, name)
 			-- `.loop`, `1f` or an address can be defined in a way the label scan does not see.
-			if name and not named[name] and (row or not name:find("^[%d.$]")) then
+			if name ~= "" and not named[name] and (rows or not name:find("^[%d.$]")) then
 				named[name] = true
-				table.insert(facts.references, { name = name, row = row })
+				table.insert(facts.references, { name = name, rows = rows })
 			end
 		end
 	end
@@ -432,37 +465,75 @@ function M.ai(words, cmd)
 		return vim.notify(text:format(bytes, ai.limit), vim.log.levels.WARN)
 	end
 
-	local command = config.ai_command
+	local command, problem = M.ai_command()
+	local typed = words and #words > 0 and table.concat(words, " ")
+	if not typed and type(config.ai_prompt) ~= "string" then
+		problem = "`ai_prompt` must be a string"
+	elseif not vim.iter(lines):any(instruction) then
+		problem = "there is no instruction in these lines"
+	end
+	if problem then
+		return vim.notify("uops: nothing sent, " .. problem, vim.log.levels.WARN)
+	end
 	local reply = command and ai.open() or nil
 	vim.cmd.redraw()
-	local facts = inspect(buf, lines, first)
-	facts.instruction = words and #words > 0 and table.concat(words, " ") or config.ai_prompt
-	facts.origins = source.origins(buf, first, last, vim.b[buf].uops_source or vim.api.nvim_buf_get_name(buf))
-	facts.archs, facts.cpu, facts.remote = M.host().archs, host.name, host.name and vim.env.SSH_CONNECTION ~= nil
-	local left = 2
+	local left, over = 2, false
+	local function fail(why)
+		if not over then
+			over = true
+			ai.tell(reply, "uops: nothing sent, " .. vim.trim(why):gsub("%s*\n%s*", " "))
+		end
+	end
+	-- Whatever goes wrong on the way ends as a line in the reply window.
+	local function attempt(action)
+		local ok, err = pcall(action)
+		if not ok then
+			over = false
+			fail("collecting the context failed: " .. tostring(err))
+		end
+	end
+	vim.defer_fn(function()
+		fail(("the context was not complete after %g seconds"):format(ai.timeout / 1000))
+	end, ai.timeout)
+	local facts
 	local function finish()
 		left = left - 1
+		if left > 0 or over then
+			return
+		end
+		over = true
 		-- A closed reply window cancels the request.
-		if left == 0 and (not reply or vim.api.nvim_buf_is_valid(reply)) then
+		if not reply or vim.api.nvim_buf_is_valid(reply) then
 			ai.send(reply, command, lines, first, facts)
 		end
 	end
-	define(buf, facts.definitions or {}, finish)
-	if facts.arm or not facts.archs then
-		facts.forms = not facts.arm and forms_of(facts.insns) or nil
-		return finish()
-	end
-	sources(function(_, failure)
-		if failure then
-			return ai.tell(reply, "uops: nothing sent, uops.info unavailable: " .. vim.trim(failure))
+	attempt(function()
+		facts = inspect(buf, lines, first)
+		facts.instruction = typed or config.ai_prompt
+		facts.origins = source.origins(buf, first, last, vim.b[buf].uops_source or vim.api.nvim_buf_get_name(buf))
+		facts.archs, facts.cpu, facts.remote = M.host().archs, host.name, host.name and vim.env.SSH_CONNECTION ~= nil
+		define(buf, facts.definitions or {}, function()
+			attempt(finish)
+		end)
+		if facts.arm or not facts.archs then
+			facts.forms = not facts.arm and forms_of(facts.insns) or nil
+			return finish()
 		end
-		facts.forms = forms_of(facts.insns)
-		finish()
+		sources(function(_, failure)
+			attempt(function()
+				if failure then
+					return fail("uops.info unavailable: " .. failure)
+				end
+				facts.forms = forms_of(facts.insns)
+				finish()
+			end)
+		end)
 	end)
 end
 
+--- The configured command and what is wrong with it, if anything.
 function M.ai_command()
-	return config.ai_command
+	return config.ai_command, ai.problem(config.ai_command)
 end
 
 function M.refresh()

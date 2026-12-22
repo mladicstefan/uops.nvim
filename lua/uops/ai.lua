@@ -5,8 +5,21 @@ M.timeout = 120000
 -- Bytes of prompt. Linux limits one argument to 128 KB.
 M.limit = 150000
 M.argument_limit = 100000
+-- Where the command runs. A harness can tell its model about the current directory: git status, branch, user name.
+M.dir = vim.fs.joinpath(vim.fn.stdpath("cache"), "uops-ai")
 
 local reply
+-- Process groups that have not ended.
+local running = {}
+
+-- A command would outlive Neovim. This also runs on SIGHUP and SIGTERM, but not when Neovim itself is killed (SIGKILL).
+vim.api.nvim_create_autocmd("VimLeavePre", {
+	callback = function()
+		for pid in pairs(running) do
+			vim.uv.kill(-pid, "sigkill")
+		end
+	end,
+})
 
 local rules = [[
 - Use only the material below for what an instruction does, for timings and for the mapping to source lines.
@@ -23,7 +36,8 @@ local legend = [[
 Measured by uops.info. latency: cycles from an input being ready to the result being ready, `[a;b]` is the range over
 operand pairs, `≤` an upper bound. throughput: average cycles per instruction when many independent copies run back to
 back, lower is faster. uops: micro-ops, fused/unfused where both are known. ports: `1*p015+1*p23` is one micro-op on port
-0, 1 or 5 and one on port 2 or 3. `-`: not measured.]]
+0, 1 or 5 and one on port 2 or 3. `-`: not measured. The operands of a form are in Intel order, destination first, also
+when the snippet is in AT&T syntax.]]
 
 local function reference(facts)
 	if facts.arm then
@@ -106,10 +120,15 @@ end
 local function references(list, first, last)
 	return table.concat(
 		vim.tbl_map(function(entry)
-			local row = entry.row
-			local where = row
-				and ("line %d, %s the snippet"):format(row, row >= first and row <= last and "inside" or "outside")
-			return ("- `%s`: %s"):format(entry.name, where or "not defined in this file")
+			local rows, where = entry.rows or {}, "not defined in this file"
+			if #rows > 1 then
+				where = "ambiguous, defined on lines %s: the name does not show which one is meant"
+				where = where:format(table.concat(rows, ", "))
+			elseif rows[1] then
+				local inside = rows[1] >= first and rows[1] <= last
+				where = ("line %d, %s the snippet"):format(rows[1], inside and "inside" or "outside")
+			end
+			return ("- `%s`: %s"):format(entry.name, where)
 		end, list),
 		"\n"
 	)
@@ -122,7 +141,7 @@ local function build(lines, first, facts, short)
 		"## Rules\n\n" .. rules,
 		"## Reference system\n\n" .. reference(facts),
 		"## Syntax\n\n"
-			.. (order[facts.arm and "arm" or facts.syntax] or "No operand shows whether this is AT&T or Intel syntax."),
+			.. (order[facts.arm and "arm" or facts.syntax] or "The syntax, AT&T or Intel, could not be determined."),
 		("## Snippet\n\nLines %d to %d, each after its line number. Comments without a number name the source line.\n\n"):format(
 			first,
 			last
@@ -145,7 +164,7 @@ end
 --- The prompt for `lines`, which start at row `first`; nil and its size when it exceeds `limit` bytes. The facts:
 --- `instruction`, `arm`, `cpu`, `archs`, `remote`, `syntax` ("att", "intel" or nil), `origins` (see `source.origins`),
 --- `forms` ({ mnemonic, form, ext, note, rows }), `definitions` ({ mnemonic, text }, nil without a language server) and
---- `references` ({ name, row }, no row when the file does not define it).
+--- `references` ({ name, rows }, no rows when the file does not define it).
 function M.prompt(lines, first, facts, limit)
 	local text = build(lines, first, facts)
 	if #text > limit then
@@ -164,7 +183,10 @@ function M.open()
 	-- Closing the window or a new reply unloads the buffer, which stops its command.
 	vim.bo[buf].bufhidden = "wipe"
 	if win ~= -1 then
+		local fixed = vim.wo[win].winfixbuf
+		vim.wo[win].winfixbuf = false
 		vim.api.nvim_win_set_buf(win, buf)
+		vim.wo[win].winfixbuf = fixed
 	else
 		if reply and vim.api.nvim_buf_is_valid(reply) then
 			vim.api.nvim_buf_delete(reply, { force = true })
@@ -176,6 +198,18 @@ function M.open()
 	vim.wo[win][0].wrap, vim.wo[win][0].linebreak = true, true
 	M.tell(buf, "uops: collecting the context…")
 	return buf
+end
+
+--- What is wrong with a value of `ai_command`, or nil.
+function M.problem(command)
+	if command == false then
+		return
+	end
+	local valid = vim.islist(command) and #command > 0 and command[1] ~= ""
+	for _, word in ipairs(valid and command or {}) do
+		valid = valid and type(word) == "string"
+	end
+	return not valid and '`ai_command` must be false or a list of strings such as { "claude", "-p" }' or nil
 end
 
 --- Replaces the text of the reply buffer; without one (`ai_command = false`) it is a message.
@@ -230,6 +264,7 @@ local function run(buf, command, prompt)
 		end
 	end
 
+	vim.fn.mkdir(M.dir, "p")
 	vim.api.nvim_create_autocmd("BufUnload", { buffer = buf, once = true, callback = stop })
 	M.tell(buf, ("uops: waiting for `%s`…"):format(name))
 	local ok, result = pcall(
@@ -238,6 +273,14 @@ local function run(buf, command, prompt)
 		{
 			stdin = stdin,
 			detach = true,
+			cwd = M.dir,
+			env = {
+				-- Claude Code replaces `@path` anywhere in a prompt with the contents of that file, without a tool call.
+				-- Assembly is full of `@`, and a comment can name any file.
+				CLAUDE_CODE_DISABLE_ATTACHMENTS = "1",
+				-- For a home directory under version control: `M.dir` is then inside a repository.
+				CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS = "1",
+			},
 			stdout = vim.schedule_wrap(function(_, data)
 				if data then
 					add(data)
@@ -248,7 +291,7 @@ local function run(buf, command, prompt)
 			end),
 		},
 		vim.schedule_wrap(function(result)
-			exited = true
+			exited, running[proc.pid] = true, nil
 			if result.signal ~= 0 then
 				finish("was stopped by signal " .. result.signal)
 			elseif result.code ~= 0 then
@@ -262,7 +305,7 @@ local function run(buf, command, prompt)
 	if not ok then
 		return finish("did not start: " .. tostring(result):gsub("^.-:%d+: ", ""))
 	end
-	proc = result
+	proc, running[result.pid] = result, true
 	vim.defer_fn(function()
 		finish(("did not finish within %g seconds"):format(M.timeout / 1000))
 	end, M.timeout)

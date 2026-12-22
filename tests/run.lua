@@ -2124,6 +2124,17 @@ for typed_line, want in pairs({
 end
 
 local ai = require("uops.ai")
+ai.dir = vim.fs.joinpath(tmp, "ai")
+vim.o.swapfile = false
+-- The clipboard of whoever runs the tests is out of reach from here on.
+local clipboard, provider, features = nil, 1, vim.fn.has
+vim.g.loaded_clipboard_provider = 1
+vim.fn.setreg = function(name, text)
+	clipboard = name .. text
+end
+vim.fn.has = function(feature)
+	return feature == "clipboard" and provider or features(feature)
+end
 local measured = setmetatable({}, {
 	__index = function(_, row)
 		return row == forms.match(index, asm.parse("\tcqto"), function() end).row and "|||||" or "3|0.50|0.25|1|2|1*p06"
@@ -2337,7 +2348,7 @@ has("project of the built file", ask("8,13Uops ai"), "secret_sauce")
 local intel_file = write("intel.s", table.concat(vim.api.nvim_buf_get_lines(intel, 0, -1, false), "\n"))
 open_asm(intel_file)
 has("Intel", ask("%Uops ai"), "Intel syntax: destination first, source last.")
-has("no syntax to see", ask("6Uops ai"), "No operand shows whether this is AT&T or Intel syntax.")
+has("Intel from the rest of the file", ask("6Uops ai"), "Intel syntax: destination first, source last.")
 open_asm(write("arm.s", table.concat(vim.api.nvim_buf_get_lines(aarch64, 0, -1, false), "\n") .. "\n\tbl\tmemcpy"))
 text = ask("%Uops ai")
 has("AArch64", text, "The code is AArch64. uops.info has no ARM measurements, so there are no timings.")
@@ -2398,7 +2409,9 @@ vim.lsp.start({
 					local word =
 						vim.fn.getline(params.position.line + 1):sub(params.position.character + 1):match("^%a+")
 					asked[#asked + 1] = word
-					if word ~= "nop" then
+					if word == "svc" or word == "madd" then
+						cb(nil, word == "madd" and { contents = "madd [ARM]" } or nil)
+					elseif word ~= "nop" then
 						cb(nil, {
 							contents = (word:gsub("^add.", "add"))
 								.. " [x86-64]\nWhat it does\n\n\n## Forms\n\nlong list",
@@ -2417,9 +2430,12 @@ vim.wait(1000, function()
 	return #vim.lsp.get_clients({ bufnr = 0, method = "textDocument/hover" }) > 0
 end)
 local started = vim.uv.hrtime()
-text = ask("%Uops ai")
+vim.cmd("%Uops ai")
+local blocked = (vim.uv.hrtime() - started) / 1e9
+text = ask("echo")
 local took = (vim.uv.hrtime() - started) / 1e9
 check("ai waits three seconds for definitions", took > 2.9 and took < 4, true)
+check("ai does not block Neovim meanwhile", blocked < 1, true)
 check("ai asks once per mnemonic", table.concat(asked, " "), "addl addq nop retq")
 has(
 	"shared definition",
@@ -2427,8 +2443,18 @@ has(
 	"\n`addl`, `addq`\n`````\nadd [x86-64]\nWhat it does\n\n\n## Forms\n\nlong list\n`````\n"
 )
 has("missing definition", text, "\n`nop`: definition not available\n")
-vim.api.nvim_buf_set_lines(0, 0, -1, false, { "\tadd\tx0, x1, x0", "\tret" })
+vim.api.nvim_buf_set_lines(0, 0, -1, false, { "\tsvc\t#0", "\tmadd\tx0, x1, x2, x3", "\tadd\tx0, x1, x0", "\tret" })
+asked, started = {}, vim.uv.hrtime()
 has("x86 definition of an AArch64 instruction", ask("%Uops ai"), "`add`: definition not available")
+check("ai stops asking a server that only knows x86", table.concat(asked, " "), "svc madd add")
+has("AArch64 definition", reply(), "madd [ARM]")
+check("ai does not wait for it", (vim.uv.hrtime() - started) / 1e9 < 2, true)
+vim.api.nvim_buf_set_lines(0, 0, -1, false, { "f:", "\tnop" })
+sent = 0
+vim.cmd("%Uops ai")
+vim.api.nvim_win_close(replies()[1], true)
+vim.wait(3300)
+check("ai sends nothing once the window is closed", sent, 0)
 vim.bo.modified = false
 vim.lsp.get_clients({ bufnr = 0 })[1]:stop(true)
 
@@ -2475,47 +2501,280 @@ end
 check("ai opens nothing for it", #replies(), 0)
 ai.limit, ai.argument_limit = limit, argument_limit
 
-local clipboard
-vim.g.clipboard = {
-	name = "fake",
-	copy = {
-		["+"] = function(copied)
-			clipboard = table.concat(copied, "\n")
-		end,
-		["*"] = function() end,
-	},
-	paste = {
-		["+"] = function() end,
-		["*"] = function() end,
-	},
-}
-vim.g.loaded_clipboard_provider = nil
-vim.cmd("runtime autoload/provider/clipboard.vim")
 use(false)
 warned = {}
 vim.cmd("11,13Uops ai")
 vim.wait(1000, function()
 	return #warned > 0
 end)
-check("ai clipboard", clipboard, text)
+check("ai clipboard", clipboard, "+" .. text)
 check(
 	"ai clipboard message",
 	table.concat(warned),
 	("uops: copied the prompt to the clipboard (%d bytes)"):format(#text)
 )
 check("ai clipboard opens nothing", #replies(), 0)
-local features = vim.fn.has
-vim.fn.has = function(feature)
-	return feature ~= "clipboard" and features(feature) or 0
-end
+provider = 0
 warned, clipboard = {}, nil
 vim.cmd("11,13Uops ai")
 vim.wait(1000, function()
 	return #warned > 0
 end)
-vim.fn.has = features
 check("ai without a clipboard", table.concat(warned), "uops: Neovim has no clipboard provider, see :help clipboard")
 check("ai without a clipboard copies nothing", clipboard, nil)
+
+use({ "cat" })
+-- Which lines the prompt names, with a boundary at each end of the snippet.
+local edges = write("edges.s", "a:\n\tnop\nb:\n\tnop\nc:\n\tjmp\ta\n\tjmp\tb\n\tjmp\tc\n\tjmp\td\nd:\n\tnop\ne:\n\tnop")
+open_asm(edges)
+text = ask("3,10Uops ai")
+for name, want in pairs({
+	a = "line 1, outside",
+	b = "line 3, inside",
+	c = "line 5, inside",
+	d = "line 10, inside",
+}) do
+	has("reference " .. name, text, ("- `%s`: %s the snippet"):format(name, want))
+end
+has("first line of the snippet excluded", ask("4,9Uops ai"), "- `b`: line 3, outside the snippet")
+has("last line of the snippet excluded", reply(), "- `d`: line 10, outside the snippet")
+
+local function references(buf_lines, range)
+	open_asm(write("names.s", table.concat(buf_lines, "\n")))
+	return ask((range or "%") .. "Uops ai"):match("snippet names%.\n\n(.-)\n*$") or ""
+end
+check(
+	"ai lists every label of a name",
+	references({ "\tcallq\ta::show", "\tcallq\tb", "a::show:", "\tnop", "a::show:", "\tnop", "b:", "a::show:" }, "1,2"),
+	"- `a::show`: ambiguous, defined on lines 3, 5, 8: the name does not show which one is meant\n"
+		.. "- `b`: line 7, outside the snippet"
+)
+check(
+	"ai names a label only where it stands alone",
+	references({
+		"\tcallq\tcore::ptr::drop_in_place<main>",
+		"\tcallq\tcore::{main}::f",
+		"\tleaq\tx::f<main>(%rip), %rax",
+		"\tjmpq\t*main_2(,%rax,8)",
+		"\tjmpq\t*x.main(,%rax,8)",
+		"\tjmpq\t*x::g<u8>(,%rax,8)",
+		"\tleaq\tenviron(%rip), %rdi",
+		"\tmovl\t%eax, counter+4(%rip)",
+		"\tmovq\t%xmm0, <a, b>::c(%rip)",
+		"\tmovq\tstdout@GOTPCREL(%rip), %rdi",
+		"\tmov\trax, qword ptr [rip + tick@GOTPCREL]",
+		"\tjmpq\t*core::<a>::g(,%rax,8)",
+		"\tmovq\t%rax, %rcx # noted",
+		"\tjmp\tshort main",
+		"main:",
+		"x::g:",
+		"<a>::g:",
+		"noted:",
+	}),
+	table.concat({
+		"- `core::ptr::drop_in_place<main>`: not defined in this file",
+		"- `core::{main}::f`: not defined in this file",
+		"- `x::f<main>`: not defined in this file",
+		"- `environ`: not defined in this file",
+		"- `counter`: not defined in this file",
+		"- `<a, b>::c`: not defined in this file",
+		"- `stdout`: not defined in this file",
+		"- `tick`: not defined in this file",
+		"- `main`: line 15, inside the snippet",
+	}, "\n")
+)
+check(
+	"ai finds a label in an operand",
+	references({
+		"\tjmpq\t*.LJTI0_0(,%rax,8)",
+		"\tleaq\t<a::B as c::D<u8, u16>>::e(%rip), %rax",
+		"\tleaq\tf(int, char)(%rip), %rax",
+		".LJTI0_0:",
+		"<a::B as c::D<u8, u16>>::e:",
+		"f(int, char):",
+	}),
+	"- `.LJTI0_0`: line 4, inside the snippet\n- `<a::B as c::D<u8, u16>>::e`: line 5, inside the snippet\n"
+		.. "- `f(int, char)`: line 6, inside the snippet"
+)
+check(
+	"ai AArch64 references",
+	references({
+		"\ttbz\tw10, #31, .LBB0_18",
+		"\tcbnz\tx10, .LBB0_19",
+		"\tadd\tx0, x0, :lo12:table",
+		"\tldr\tx0, [x1, :got_lo12:stdout]",
+		".LBB0_18:",
+		".LBB0_19:",
+	}),
+	"- `.LBB0_18`: line 5, inside the snippet\n- `.LBB0_19`: line 6, inside the snippet\n"
+		.. "- `table`: not defined in this file\n- `stdout`: not defined in this file"
+)
+
+for _, case in ipairs({
+	{ "intel", "\tmov eax, 1", "\tjmp $" },
+	{ "intel", "\tmov eax, 1", "len: equ $ - fmt" },
+	{ "intel", "\tmov eax, 1", 'fmt: db "%d", 10, 0', 'msg: db "%al", "%cl"' },
+	{ "att", "\tmovq\t%rax, foo", "\tpushq\t$1" },
+	{ "intel", "\tmov eax, %1" },
+	{ "att", "\tcallq\t*foo(%rip)" },
+	{ "nil", "\tjne\t.L1", "\tretq", "\tpushq\t$1" },
+}) do
+	check("syntax of " .. table.concat(case, " | ", 2), tostring(asm.syntax(vim.list_slice(case, 2))), case[1])
+end
+open_asm(write("jne.s", "f:\n\tmovq\t%rax, %rcx\n.L1:\n\tjne\t.L1\n\tretq"))
+has("AT&T from the rest of the file", ask("4,5Uops ai"), "AT&T syntax: source first")
+open_asm(write("ret.s", "f:\n\tjne\tf\n\tretq"))
+has("unknown syntax", ask("%Uops ai"), "The syntax, AT&T or Intel, could not be determined.")
+
+-- These took 26 and 0.7 seconds with a search of every part of the line.
+local wide = "a::Map<" .. ("alloc::vec::Vec<core::option::Option<demo::T>>, "):rep(70) .. "u8>::next"
+local slow = { "f:", "\tnop", "tab: db " .. ("0x12, "):rep(3000) .. "0", "\tfoo " .. ("0x12 "):rep(3000) }
+for i = 1, 8 do
+	slow[#slow + 1] = ("\tleaq\t%s%d(%%rip), %%rax"):format(wide, i)
+end
+open_asm(
+	write(
+		"slow.s",
+		table.concat(slow, "\n") .. "\n" .. wide .. "8:\n\tjmpq\t*" .. wide .. "9(,%rax,8)\n" .. wide .. "9:"
+	)
+)
+started = vim.uv.hrtime()
+vim.cmd("%Uops ai")
+check("ai long lines", (vim.uv.hrtime() - started) / 1e9 < 0.4, true)
+has("the long name", ask("echo"), "next8`: line 13, inside the snippet")
+has("the long name in a table jump", reply(), "next9`: line 15, inside the snippet")
+
+write("proj/other/main.c", "int wrong_file;")
+-- Without a newline at the end.
+vim.fn.writefile({ "int own_file;", "int second;", "int third;" }, write("proj/own/main.c", ""), "b")
+write("proj/.env", "hidden_text")
+write("proj/.git/config", "hidden_text")
+local relative = write(
+	"proj/own/main.s",
+	([[
+	.file	1 "main.c"
+	.file	2 "only_here.c"
+	.file	3 "TMP/proj/.env"
+	.file	4 "TMP/proj/.git/config"
+	.file	5 "TMP/proj/pipe"
+f:
+	.loc	1 1 1
+	nop
+	.loc	2 1 1
+	nop
+	.loc	3 1 1
+	nop
+	.loc	4 1 1
+	nop
+	.loc	5 1 1
+	nop
+	.loc	1 3 1
+	nop
+	.loc	1 99 1
+	nop
+	.loc	1 2 1
+	nop]]):gsub("TMP", tmp)
+)
+write("proj/other/only_here.c", "int wrong_file;")
+vim.system({ "mkfifo", vim.fs.joinpath(tmp, "proj/pipe") }):wait()
+local cwd = vim.fn.getcwd()
+vim.fn.chdir(vim.fs.joinpath(tmp, "proj/other"))
+open_asm(relative)
+check("hover source beside the assembly", source.describe(0, 8)[3], "int own_file;")
+check("hover source in the current directory", source.describe(0, 10)[3], "int wrong_file;")
+text = ask("%Uops ai")
+vim.fn.chdir(cwd)
+has("source beside the assembly", text, "main.c:1: int own_file;\n")
+has("a later line of it", text, "main.c:3: int third;\n")
+has("no source text from the current directory", text, "wrong_file", false)
+has("no hidden files", text, "hidden_text", false)
+has("names the hidden file", text, ".env:1\n")
+has("a pipe is not read", text, "pipe:1\n")
+has("a line the source does not have", text, "main.c:99\n")
+source.limit = 20
+text = ask("%Uops ai")
+has("source within the read limit", text, "main.c:1: int own_file;\n")
+has("source cut by the read limit", text, "main.c:2\n")
+has("source beyond the read limit", text, "main.c:3\n")
+source.limit = 2 ^ 24
+
+-- The project is reached through a link, and its files are named by their real path.
+vim.uv.fs_symlink(vim.fs.joinpath(tmp, "proj"), vim.fs.joinpath(tmp, "linked"))
+open_asm(att_file)
+vim.b.uops_source = vim.fs.joinpath(tmp, "linked/a.rs")
+has("project behind a link", ask("8,13Uops ai"), "secret_sauce")
+vim.b.uops_source = nil
+vim.env.HOME = vim.fs.joinpath(tmp, "proj/target")
+has("no text from a directory that holds the home directory", ask("8,13Uops ai"), "secret_sauce", false)
+vim.env.HOME = home
+
+local origins = source.origins
+source.origins = function()
+	error("broken\nin two lines")
+end
+has(
+	"an error ends in the reply",
+	ask("11Uops ai", "nothing sent"),
+	"uops: nothing sent, collecting the context failed: "
+)
+has("an error is one line", reply(), "broken in two lines")
+source.origins = origins
+local late = {}
+data.get = function(name, parse, cb)
+	late[#late + 1] = function()
+		stub(name, parse, cb)
+	end
+end
+ai.timeout, sent = 50, 0
+uops.setup({})
+check(
+	"ai does not collect forever",
+	ask("11Uops ai", "nothing sent"),
+	"uops: nothing sent, the context was not complete after 0.05 seconds"
+)
+vim.iter(late):each(function(answer)
+	answer()
+end)
+check("ai sends nothing after it gave up", sent, 0)
+data.get, ai.timeout = stub, 120000
+
+local nothing = "uops: nothing sent, "
+local command_error = nothing .. '`ai_command` must be false or a list of strings such as { "claude", "-p" }'
+vim.cmd("silent only")
+for _, bad in ipairs({ "cat", true, {}, { "cat", 1 }, { 1 }, { "" }, { "cat", x = 1 } }) do
+	uops.setup({ ai_command = bad })
+	warned = {}
+	vim.cmd("11Uops ai")
+	check("ai_command = " .. vim.inspect(bad), table.concat(warned), command_error)
+end
+use({ "cat" })
+for _, bad in ipairs({ false, { "x" } }) do
+	uops.setup({ ai_prompt = bad })
+	warned = {}
+	vim.cmd("11Uops ai")
+	check("ai_prompt = " .. vim.inspect(bad), table.concat(warned), nothing .. "`ai_prompt` must be a string")
+end
+uops.setup({ ai_prompt = "Short." })
+open_asm(write("none.s", "\t.text\n\n# note\nf:\nfmt: db 1\n\tnop"))
+warned = {}
+vim.cmd("1,5Uops ai")
+check("ai without an instruction", table.concat(warned), nothing .. "there is no instruction in these lines")
+check("ai then opens nothing", #replies(), 0)
+
+-- The directory and the environment keep Claude Code from adding files and git details to the request.
+open_asm(att_file)
+use({ "/bin/sh", "-c", "pwd; ls -A; echo; env; echo end" })
+vim.env.UOPS_TEST = "inherited"
+text = ask("11Uops ai", "\nend")
+check("ai runs in its own empty directory", vim.split(text, "\n\n")[1], vim.uv.fs_realpath(ai.dir))
+has("no file mentions", text, "\nCLAUDE_CODE_DISABLE_ATTACHMENTS=1\n")
+has("no git status", text, "\nCLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1\n")
+has("inherits the environment", text, "\nUOPS_TEST=inherited\n")
+
+vim.wo[replies()[1]].winfixbuf = true
+use({ "cat" })
+has("a window with a fixed buffer", ask("11Uops ai"), "Lines 11 to 11,")
+check("ai keeps the buffer fixed", vim.wo[replies()[1]].winfixbuf, true)
 
 local gate_file, pid_file = vim.fs.joinpath(tmp, "gate"), vim.fs.joinpath(tmp, "pid")
 local function alive()
@@ -2567,6 +2826,39 @@ ask("11Uops ai", "partial")
 vim.api.nvim_win_close(replies()[1], true)
 check("closing the ai window stops the command", dies(), true)
 
+-- Neovim takes the command with it, also one that ignores SIGTERM.
+local leave = write(
+	"leave.lua",
+	([[
+	vim.opt.rtp:prepend(%q)
+	require("uops.data").dir = %q
+	require("uops.ai").dir = %q
+	local command = { "/bin/sh", "-c", "trap '' TERM HUP; sleep 30 & echo $! > '%s'; echo partial; wait" }
+	require("uops").setup({ uarch = {}, ai_command = command })
+	vim.cmd.edit(%q)
+	vim.bo.filetype = "asm"
+	require("uops.data").get = function(_, parse, cb) cb(parse("")) end
+	vim.cmd("11Uops ai")
+	]]):format(vim.o.rtp:match("^[^,]+"), tmp, ai.dir, pid_file, att_file)
+)
+for _, how in ipairs({ "sighup", "sigterm", "qa!" }) do
+	vim.fs.rm(pid_file, { force = true })
+	local socket = vim.fs.joinpath(tmp, how .. ".sock")
+	local child =
+		vim.system({ vim.v.progpath, "-n", "--clean", "--headless", "--listen", socket, "-c", "luafile " .. leave })
+	vim.wait(10000, function()
+		return vim.fn.getfsize(pid_file) > 0
+	end, 5)
+	check("ai runs before " .. how, alive(), true)
+	if how == "qa!" then
+		vim.rpcnotify(vim.fn.sockconnect("pipe", socket, { rpc = true }), "nvim_command", how)
+	else
+		child:kill(how)
+	end
+	check("ai ends with Neovim on " .. how, dies(), true)
+	child:kill("sigkill")
+end
+
 warned = {}
 local reported = {}
 for _, kind in ipairs({ "start", "ok", "warn", "info", "error" }) do
@@ -2582,6 +2874,12 @@ for command_name, want in pairs({
 	reported = {}
 	require("uops.health").check()
 	has("health " .. command_name, table.concat(reported, "\n"), want)
+end
+for _, bad in ipairs({ "cat", {} }) do
+	use(bad)
+	reported = {}
+	require("uops.health").check()
+	has("health " .. vim.inspect(bad), table.concat(reported, "\n"), "error `ai_command` must be false or a list")
 end
 use(false)
 require("uops.health").check()
