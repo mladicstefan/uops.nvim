@@ -21,44 +21,117 @@ function M.output(path, args)
 	return vim.fs.joinpath(M.dir, ("%s-%s.s"):format(vim.fn.fnamemodify(path, ":t:r"), hash))
 end
 
+local function read(path)
+	local file, err = io.open(path, "rb")
+	if not file then
+		return nil, err
+	end
+	local text = file:read("*a")
+	file:close()
+	return text
+end
+
+-- The words before a `--`, those after it, and the `+toolchain`, which rustup takes only as the first word.
+local function split(args)
+	local before, toolchain = {}, nil
+	for i, word in ipairs(args) do
+		if word == "--" then
+			return before, vim.list_slice(args, i + 1), toolchain
+		elseif vim.startswith(word, "+") then
+			toolchain = word
+		else
+			before[#before + 1] = word
+		end
+	end
+	return before, {}, toolchain
+end
+
+-- The first of the words that is one of the options, and its value.
+local function option(words, options)
+	for i, word in ipairs(words) do
+		local name = word:match("^%-%-[%a-]+") or word:match("^%-%a")
+		if name and vim.list_contains(options, name) then
+			local value = word:sub(#name + 1):gsub("^=", "")
+			return name, value ~= "" and value or words[i + 1]
+		end
+	end
+end
+
+-- What a file without a crate leaves open: plain rustc takes it for a program in the edition of 2015.
+local function guess(path, words)
+	local text, name, flags = "\n" .. (read(path) or ""), vim.fn.fnamemodify(path, ":t:r"), {}
+	if not option(words, { "--edition" }) then
+		flags[1] = "--edition=2021"
+	end
+	local typed = option(words, { "--crate-type", "--test" }) or text:find("\n#![crate_type", 1, true)
+	if not typed and not text:find("fn main(", 1, true) then
+		flags[#flags + 1] = "--crate-type=lib"
+	end
+	-- Rustc takes the file's name, but only with letters, digits, `_` and `-` in it.
+	typed = option(words, { "--crate-name" }) or text:find("\n#![crate_name", 1, true)
+	if not typed and name:find("[^%w_\128-\255-]") then
+		flags[#flags + 1] = "--crate-name=" .. name:gsub("[^%w_\128-\255]", "_")
+	end
+	return flags
+end
+
 --- The compiler writes to `out`, and without cargo the files it read to `out .. ".d"`. A crate can be built without
---- `out`; the assembly is then next to cargo's own output.
-function M.command(path, args, out)
+--- `out`; the assembly is then next to cargo's own output. `alone`: leave a crate above the file out of it.
+function M.command(path, args, out, alone)
 	local lang = path ~= "" and vim.filetype.match({ filename = path })
-	local root = lang == "rust" and vim.fs.root(path, "Cargo.toml") or nil
+	local root = lang == "rust" and not alone and vim.fs.root(path, "Cargo.toml") or nil
+	local before, after, toolchain = split(args)
 	local cmd
 	if root then
-		local cut = vim.fn.index(args, "--")
-		local emit = out and "asm=" .. out or "asm"
+		local profile = option(before, { "--release", "-r", "--profile" })
 		cmd = {
-			{ "cargo", "rustc", "--release", "--message-format=json" },
-			vim.list_slice(args, 1, cut < 0 and #args or cut),
-			{ "--", "--emit", emit, "-C", "debuginfo=line-tables-only", "-C", "codegen-units=1" },
-			cut < 0 and {} or vim.list_slice(args, cut + 2),
+			{ "cargo", toolchain or {}, "rustc", profile and {} or "--release", "--message-format=json" },
+			before,
+			{ "--", "--emit", out and "asm=" .. out or "asm" },
+			{ "-C", "debuginfo=line-tables-only", "-C", "codegen-units=1" },
+			after,
 		}
 	elseif lang == "rust" then
 		local emit = { "--emit", "asm", "--emit", "dep-info=" .. out .. ".d", "-o", out }
-		cmd = { { "rustc", "-O", "-C", "debuginfo=line-tables-only" }, emit, args, path }
+		local words = vim.list_extend(before, after)
+		cmd = {
+			"rustc",
+			toolchain or {},
+			"-O",
+			"-C",
+			"debuginfo=line-tables-only",
+			emit,
+			guess(path, words),
+			words,
+			path,
+		}
 	elseif lang == "c" then
 		cmd = { { "cc", "-O2", "-g1", "-S", "-o", out, "-MMD", "-MF", out .. ".d" }, args, path }
 	end
-	return cmd and vim.iter(cmd):flatten():totable(), root
+	return cmd and vim.iter(cmd):flatten(math.huge):totable(), root
 end
 
 function M.strip(text)
-	local kept, debug = {}, false
-	for line in text:gmatch("[^\n]*\n?") do
-		local directive, name = line:match('^%s*(%.%l+)%s*"?([^%s",]*)')
+	text = "\n" .. text
+	local kept, from, at, debug = {}, 1, 1, false
+	while at do
+		local directive, name = text:match('^\n[ \t]*(%.%l+)[ \t]*"?([^%s",]*)', at)
+		local was = debug
 		if directive == ".section" then
 			debug = vim.startswith(name, ".debug_")
 		elseif directive == ".text" or directive == ".data" or directive == ".bss" then
 			debug = false
 		end
-		if not debug then
-			kept[#kept + 1] = line
+		if debug and not was then
+			kept[#kept + 1] = text:sub(from, at)
+		elseif was and not debug then
+			from = at + 1
 		end
+		-- Only lines that can start with one of these directives: looking at each line takes three times as long.
+		at = text:find("\n[ \t]*%.[stdb][eas][cxts]", at + 1)
 	end
-	return table.concat(kept)
+	kept[#kept + 1] = not debug and text:sub(from) or nil
+	return table.concat(kept):sub(2)
 end
 
 local function attempt(action)
@@ -102,13 +175,22 @@ local function hashed(dir, name)
 	return name:find("%-" .. hash .. "$") or dir:find("/" .. hash .. "/out$")
 end
 
--- The hashed directory and name of an artifact. Cargo reports only `release/demo`, a hard link to the hashed file.
-local function unit(artifact)
-	local package = artifact.package_id:match("#([^@]+)@") or artifact.package_id:match("([^/]+)#") or ""
+local function package_name(artifact)
+	return artifact.package_id:match("#([^@]+)@") or artifact.package_id:match("([^/]+)#") or ""
+end
+
+-- The directory and name cargo built an artifact under. Cargo reports only `release/demo`, a hard link to that file.
+local function unit(artifact, layout)
+	local package = package_name(artifact)
 	for _, file in ipairs(artifact.filenames) do
 		local dir, name = vim.fs.dirname(file), stem(vim.fs.basename(file))
 		if hashed(dir, name) then
 			return dir, name
+		end
+		local top, inner = layout.target_directory, layout.build_directory
+		local final = dir
+		if top and inner and vim.startswith(dir, top .. "/") then
+			dir = inner .. dir:sub(#top + 1)
 		end
 		local places = { dir, vim.fs.joinpath(dir, "deps") }
 		-- An example is one directory further down.
@@ -122,7 +204,8 @@ local function unit(artifact)
 		for _, place in ipairs(stat and places or {}) do
 			for entry in vim.fs.dir(place) do
 				local twin = stem(entry)
-				if vim.startswith(twin, prefix) and hashed(place, twin) then
+				-- Without a hash, as for a cdylib before 1.100, cargo builds again when another configuration wrote the file.
+				if vim.startswith(twin, prefix) and (place ~= final or hashed(place, twin)) then
 					local other = vim.uv.fs_stat(vim.fs.joinpath(place, entry))
 					if other and other.ino == stat.ino then
 						return place, twin
@@ -137,11 +220,16 @@ end
 local rank = { test = 3, bench = 3, example = 3, bin = 2, ["custom-build"] = 0 }
 
 -- The assembly of the target cargo just built. Nothing when it cannot be told for certain, `nil, true` for several files.
-local function locate(stdout, root)
-	local manifest = vim.uv.fs_realpath(vim.fs.joinpath(root, "Cargo.toml"))
+local function locate(stdout, root, args, layout)
+	local before = split(args)
+	local _, typed = option(before, { "--manifest-path" })
+	local _, package = option(before, { "-p", "--package" })
+	typed = typed or "Cargo.toml"
+	local manifest = vim.uv.fs_realpath(vim.startswith(typed, "/") and typed or vim.fs.joinpath(root, typed))
 	local built, top = nil, -1
 	for artifact in messages(stdout, "compiler-artifact") do
-		if vim.uv.fs_realpath(artifact.manifest_path) == manifest then
+		local ours = package and package_name(artifact) == package:match("^[^@]+")
+		if ours or not package and vim.uv.fs_realpath(artifact.manifest_path) == manifest then
 			local at = rank[artifact.target.kind[1]] or 1
 			if at >= top then
 				-- Two of the same rank leave the target unknown.
@@ -151,7 +239,7 @@ local function locate(stdout, root)
 	end
 	local dir, name
 	if built then
-		dir, name = unit(built)
+		dir, name = unit(built, layout)
 	end
 	if not dir then
 		return
@@ -173,16 +261,6 @@ local function locate(stdout, root)
 	return nil, newest ~= nil
 end
 
-local function read(path)
-	local file, err = io.open(path, "rb")
-	if not file then
-		return nil, err
-	end
-	local text = file:read("*a")
-	file:close()
-	return text
-end
-
 -- Whether `out` now holds `text`.
 local function save(text, out)
 	-- A new timestamp makes Neovim load the buffer again, or ask when it has unsaved changes. Those are kept.
@@ -196,20 +274,31 @@ local function save(text, out)
 	return same
 end
 
+-- The time of the last change is in it because a program can set the modification time, but not that one.
 local function stamp(path)
 	local stat = vim.uv.fs_stat(path)
-	return ("%s %s"):format(stat and ("%d.%d.%d"):format(stat.mtime.sec, stat.mtime.nsec, stat.size) or "gone", path)
+	local parts = stat and { stat.mtime.sec, stat.mtime.nsec, stat.ctime.sec, stat.ctime.nsec, stat.size } or { "gone" }
+	return table.concat(parts, ".") .. " " .. path
 end
 
--- Beside `out`, what it and the files it was made from were at that time: one line each, `out` last.
-local function remember(out, inputs)
-	local lines = vim.tbl_map(stamp, inputs)
-	lines[#lines + 1] = stamp(out)
-	vim.fn.writefile(lines, out .. ".from")
+-- Beside `out`, the stamps of the files it was made from and its own, one line each, `out` last.
+local function remember(out, stamps)
+	stamps[#stamps + 1] = stamp(out)
+	vim.fn.writefile(stamps, out .. ".from")
+end
+
+-- Whether one of the files changed after `time`, so that the compiler can have read an older version of it.
+local function changed(paths, time)
+	return vim.iter(paths):any(function(path)
+		local stat = vim.uv.fs_stat(path)
+		local at = stat and stat.ctime
+		return not at or at.sec > time.sec or at.sec == time.sec and at.nsec > time.nsec
+	end)
 end
 
 -- Whether `out` and the files it was made from are what they were then. `inputs` says which files those must be.
--- shortcut: a new compiler or rustfilt is not noticed for a lone file, compare their versions if that bites.
+-- shortcut: a new rustfilt or C compiler is not noticed for a lone file, nor is a variable that `env!` reads. Compare
+-- them too if that bites.
 local function fresh(out, inputs)
 	local lines = vim.fn.filereadable(out .. ".from") == 1 and vim.fn.readfile(out .. ".from") or {}
 	if #lines < 2 or lines[#lines] ~= stamp(out) or (inputs and #inputs ~= #lines - 1) then
@@ -269,32 +358,94 @@ local function enter(win, out, find)
 	end)
 end
 
--- `others`: the words for the targets that were not built, when the target was chosen for the user.
-local function show(win, out, path, lnum, root, others)
+-- The first line of the outermost function that line `lnum` of a Rust file is in, with the comments and attributes above
+-- it, and whether it is test code.
+-- shortcut: this goes by the indentation of rustfmt, use a syntax tree when other layouts matter.
+local function around(lines, lnum)
+	local function note(line)
+		return line:find("^%s*//") or line:find("^%s*#") or not line:find("%S")
+	end
+	while lines[lnum] and note(lines[lnum]) do
+		lnum = lnum + 1
+	end
+	local outer, above, first, test = math.huge, false, nil, false
+	for i = math.min(lnum, #lines), 1, -1 do
+		local line = lines[i]
+		-- These are as far to the left as the line that they belong to.
+		local indent = #line:match("^%s*") + ((line:find("^%s*[{})]") or line:find("^%s*where%f[%W]")) and 0.5 or 0)
+		if not note(line) then
+			above = indent < outer
+			outer = math.min(indent, outer)
+			first = above and line:find('^[%w%s_()"]*%f[%w]fn%s+[%w_]') and i or first
+		elseif above and line:find("%S") then
+			first = first == i + 1 and i or first
+			test = test or line:find("^%s*#%[cfg%(test%)%]") or line:find("^%s*#%[[%w_:]*test%f[%W]")
+		end
+	end
+	return first, test
+end
+
+-- Why line `lnum` has no instruction, as far as that is certain, and the commands that can show one.
+local function reason(path, lines, lnum, root, args, words, others, files)
+	local first, test = around(lines, lnum)
+	local before = split(words)
+	local typed, profile = option(before, { "--profile", "--release", "-r" })
+	local foreign = files[1] and not vim.list_contains(files, vim.uv.fs_realpath(path))
+	-- shortcut: three names, enough for a message; cargo lists the rest.
+	local try = table.concat(vim.list_slice(others or {}, 1, 3), ", :Uops asm ")
+	try = try ~= "" and ", maybe in :Uops asm " .. try or ""
+	-- A module of tests is in no other build, but a target that the user named can be the wrong one.
+	if foreign and (not test or not others) then
+		return vim.fs.basename(path) .. " is not a file of this target" .. try
+	elseif test and not option(before, { "--test", "--bench" }) and profile ~= "bench" and profile ~= "test" then
+		if root and typed then
+			return "test code needs --profile bench and no other profile"
+		end
+		local flag = root and "--profile bench" or "--test"
+		return "test code needs " .. table.concat({ ":Uops asm", flag, unpack(args) }, " ")
+	elseif not first or not others and not files[1] then
+		return
+	end
+	local generic = "generic code needs a caller" .. try
+	if vim.list_contains(words, "link-dead-code") then
+		return generic
+	end
+	local command = vim.list_extend({ ":Uops asm" }, args)
+	command[#command + 1] = root and not vim.list_contains(args, "--") and "--" or nil
+	return "unused or inlined code needs " .. table.concat(command, " ") .. " -C link-dead-code; " .. generic
+end
+
+-- `why`: gives the reason that a line of a Rust file has no instruction, from the lines of the file.
+local function show(win, out, path, lnum, why)
 	enter(win, out, function()
 		vim.b.uops_source = path
-		local row = source.find(vim.api.nvim_get_current_buf(), path, lnum)
-		if not row and others and others[1] then
-			-- shortcut: three names, enough for a message; cargo lists the rest.
-			local try = table.concat(vim.list_slice(others, 1, 3), ", :Uops asm ")
-			local why = "generic and inlined code is in the target that uses it"
-			vim.notify(
-				("uops: no instruction maps to line %d (%s; try :Uops asm %s)"):format(lnum, why, try),
-				vim.log.levels.WARN
-			)
-		elseif not row then
-			local hint = root
-					and " (code of another target, or generic code that one uses, needs --bin, --example or --test NAME)"
-				or ""
-			vim.notify(("uops: no instruction maps to line %d%s"):format(lnum, hint), vim.log.levels.WARN)
+		local buf, rust = vim.api.nvim_get_current_buf(), vim.filetype.match({ filename = path }) == "rust"
+		local row = source.find(buf, path, lnum)
+		local at = row and source.locate(buf, row)
+		if row and (not rust or not at or at.lnum == lnum) then
+			return row
+		end
+		local lines = rust and vim.split(read(path) or "", "\n") or {}
+		-- Often the next line that has an instruction is one of the same function.
+		if not row or lnum < (around(lines, at.lnum) or at.lnum) then
+			local reason = rust and why(lines)
+			local text = ("uops: no instruction maps to line %d"):format(lnum)
+				.. (row and (", showing line %d"):format(at.lnum) or "")
+				.. (reason and (" (%s)"):format(reason) or "")
+			vim.notify(text, vim.log.levels.WARN)
 		end
 		return row
 	end)
 end
 
-local function fail(result, tool, root)
-	-- Cargo prints paths relative to the workspace root, which is where Cargo.lock is.
-	local lines = root and { ("Entering directory '%s'"):format(vim.fs.root(root, "Cargo.lock") or root) } or {}
+-- Cargo prints paths relative to this. shortcut: without `layout` a Cargo.lock that a member still has misleads it, ask
+-- cargo then.
+local function workspace(root, layout)
+	return layout and layout.workspace_root or vim.fs.root(root, "Cargo.lock") or root
+end
+
+local function fail(result, tool, root, layout)
+	local lines = root and { ("Entering directory '%s'"):format(workspace(root, layout)) } or {}
 	for message in messages(result.stdout, "compiler-message") do
 		vim.list_extend(lines, vim.split(message.message.rendered, "\n", { trimempty = true }))
 	end
@@ -334,23 +485,42 @@ local function start(cmd, opts, finish)
 	return process
 end
 
-local function build(path, args, raw, done)
-	local cmd, root = M.command(path, args, raw)
+-- What `cargo metadata` says about the crate in `root`, or nil when it fails.
+local function ask(root, args, cb)
+	local before, _, version = split(args)
+	local _, manifest = option(before, { "--manifest-path" })
+	local cmd = vim.list_extend({ "cargo", version }, { "metadata", "--no-deps", "--format-version", "1" })
+	vim.list_extend(cmd, manifest and { "--manifest-path", manifest } or {})
+	start(cmd, { cwd = root, text = true }, function(result)
+		local ok, metadata = pcall(vim.json.decode, result.stdout)
+		cb(ok and result.code == 0 and metadata or nil)
+	end)
+end
+
+-- `layout`: what `cargo metadata` said, for the directories cargo works in. Without it cargo is asked only when they are
+-- needed. `alone` as for `M.command`.
+local function build(path, args, raw, layout, alone, done)
+	local cmd, root = M.command(path, args, raw, alone)
 	local function finish(result)
-		if result.code ~= 0 or result.signal ~= 0 then
+		local failed = result.code ~= 0 or result.signal ~= 0
+		local file, several = raw, nil
+		if not raw and not failed then
+			file, several = locate(result.stdout, root, args, layout or {})
+		end
+		if root and not layout and (failed or not file and not several) then
+			return ask(root, args, function(metadata)
+				layout = metadata or {}
+				finish(result)
+			end)
+		elseif failed then
 			return when_normal(function()
 				running = false
-				fail(result, cmd[1], root)
+				fail(result, cmd[1], root, layout)
 			end)
-		end
-		local file, several = raw, nil
-		if not raw then
-			file, several = locate(result.stdout, root)
-			if not file and not several then
-				-- A path cargo has not seen is a new build to it, so this compiles the crate again.
-				return build(path, args, vim.fn.tempname(), done)
-			end
-		elseif not vim.uv.fs_stat(raw) then
+		elseif not file and not several then
+			-- A path cargo has not seen is a new build to it, so this compiles the crate again.
+			return build(path, args, vim.fn.tempname(), layout, alone, done)
+		elseif raw and not vim.uv.fs_stat(raw) then
 			file, several = nil, (result.stdout .. result.stderr):find("multiple .s files", 1, true)
 		end
 		if file then
@@ -370,57 +540,75 @@ end
 
 local flags = { bin = "--bin", example = "--example", test = "--test", bench = "--bench" }
 
---- The cargo words that select the target `path` belongs to, from decoded `cargo metadata`. None when the package has
---- one target, or when several fit equally and none of them is the library. Then the words for each other target.
+-- Whether the root file of a target names `path`: the module it is in, or its file name in an `include!` or `#[path]`.
+local function declares(src, path)
+	local text, dir = read(src) or "", vim.fs.dirname(src) .. "/"
+	local module = vim.startswith(path, dir) and path:sub(#dir + 1):match("^[%w_]+")
+	return module and text:find("%f[%w]mod%s+" .. module .. "%s*[;{]")
+		or text:find('"[^"\n]*%f[^/"]' .. vim.pesc(vim.fs.basename(path)) .. '"')
+end
+
+-- With symlinks resolved, except for the file itself: a module can be a link to a file outside the crate.
+local function place(path)
+	local dir = vim.fs.dirname(path)
+	return vim.fs.joinpath(vim.uv.fs_realpath(dir) or dir, vim.fs.basename(path))
+end
+
+--- The cargo words that select the target `path` belongs to, from decoded `cargo metadata`, or nil when cargo cannot show
+--- it: it is the build script, or the package has no targets. Then the words for each other target that can use its code.
 function M.target(path, metadata, manifest)
-	local targets = {}
+	local own, users = {}, {}
+	path = place(path)
 	for _, package in ipairs(metadata.packages or {}) do
-		if vim.uv.fs_realpath(package.manifest_path) == manifest then
-			targets = vim.tbl_filter(function(target)
-				return target.kind[1] ~= "custom-build"
-			end, package.targets)
-		end
-	end
-	local found, top = {}, 0
-	for _, target in ipairs(#targets > 1 and targets or {}) do
-		local src = vim.uv.fs_realpath(target.src_path) or target.src_path
-		local dir = vim.fs.dirname(src) .. "/"
-		local score = src == path and math.huge or vim.startswith(path, dir) and #dir or 0
-		if score > top then
-			found, top = {}, score
-		end
-		found[#found + 1] = score == top and score > 0 and target or nil
-	end
-	-- A module in src/ can belong to the library or to main.rs, and it is the library's in most crates.
-	local pick = #found == 1 and found[1]
-		or vim.iter(found):find(function(target)
-			return not flags[target.kind[1]]
+		local here = vim.uv.fs_realpath(package.manifest_path) == manifest
+		local uses = vim.iter(package.dependencies or {}):any(function(dependency)
+			return dependency.path and vim.uv.fs_realpath(dependency.path) == vim.fs.dirname(manifest)
 		end)
-	local function words(target)
-		local flag = flags[target.kind[1]]
-		return flag and { flag, target.name } or { "--lib" }
-	end
-	local others = {}
-	for _, target in ipairs(pick and targets or {}) do
-		others[#others + 1] = target ~= pick and table.concat(words(target), " ") or nil
-	end
-	return pick and words(pick) or {}, others
-end
-
-local chooses =
-	vim.split("lib bin bins example examples test tests bench benches all-targets package manifest-path", " ")
-
--- Whether the words for cargo already say what to build.
-local function chosen(args)
-	for _, word in ipairs(args) do
-		if word == "--" then
-			return false
-		elseif vim.startswith(word, "-p") or vim.list_contains(chooses, word:match("^%-%-([%a-]+)")) then
-			return true
+		for _, target in ipairs((here or uses) and package.targets or {}) do
+			local flag, src = flags[target.kind[1]], place(target.src_path)
+			local words = flag and { flag, target.name } or { "--lib" }
+			-- Cargo refuses the target without them.
+			for _, feature in ipairs(target["required-features"] or {}) do
+				vim.list_extend(words, { "--features", feature })
+			end
+			if target.kind[1] == "custom-build" then
+				if here and src == path then
+					return
+				end
+			elseif here then
+				own[#own + 1] = { src = src, words = words }
+			else
+				users[#users + 1] = table.concat(vim.list_extend({ "-p", package.name }, words), " ")
+			end
 		end
 	end
-	return false
+	local pick, top = nil, -1
+	for _, target in ipairs(own) do
+		local dir = vim.fs.dirname(target.src) .. "/"
+		local score = vim.startswith(path, dir) and #dir or 0
+		if target.src == path then
+			score = math.huge
+		elseif declares(target.src, path) then
+			score = score + 2 ^ 20
+		end
+		-- Of several that fit equally the first, and cargo names the library before the others.
+		if score > top then
+			pick, top = target, score
+		end
+	end
+	-- Only the code of a library is used by other targets.
+	local library, others = pick and pick.words[1] == "--lib", {}
+	for _, target in ipairs(own) do
+		others[#others + 1] = library and target ~= pick and table.concat(target.words, " ") or nil
+	end
+	return pick and pick.words, library and vim.list_extend(others, users) or {}
 end
+
+-- The options that say what to build, so that the plugin does not have to.
+local chooses = vim.split(
+	"--lib --bin --bins --example --examples --test --tests --bench --benches --all-targets -p --package --manifest-path",
+	" "
+)
 
 -- The file that the first word names, unless it is source code.
 local function compiled(word)
@@ -529,6 +717,15 @@ local function disassemble(win, path, stat, args, rustnames)
 	vim.notify("uops: disassembling…")
 end
 
+-- A lone file has no cargo to notice another toolchain. What rustup and the search path choose by is quick to compare.
+local function toolchain()
+	local home = vim.env.RUSTUP_HOME or vim.fs.joinpath(vim.uv.os_homedir(), ".rustup")
+	local files = vim.fn.glob(vim.fs.joinpath(home, "update-hashes/*"), true, true)
+	vim.list_extend(files, { vim.fn.exepath("rustc"), vim.fs.joinpath(home, "settings.toml") })
+	files[#files + 1] = vim.fs.find({ "rust-toolchain", "rust-toolchain.toml" }, { upward = true })[1]
+	return (vim.env.RUSTUP_TOOLCHAIN or "") .. "\n" .. table.concat(vim.tbl_map(stamp, files), "\n")
+end
+
 --- `rustnames`: whether to demangle the output of a Rust file, and the names in a binary.
 function M.run(args, rustnames)
 	local win, path = vim.api.nvim_get_current_win(), vim.api.nvim_buf_get_name(0)
@@ -546,65 +743,82 @@ function M.run(args, rustnames)
 	end
 	local raw = vim.fn.tempname()
 	local cmd, root = M.command(path, args, raw)
+	local rust = vim.filetype.match({ filename = path }) == "rust"
 	if not cmd then
 		return vim.notify("uops: only Rust and C files can be built", vim.log.levels.WARN)
+	elseif not vim.uv.fs_stat(path) then
+		return vim.notify("uops: save the file first, it is not on disk yet", vim.log.levels.WARN)
 	elseif blocked(cmd[1]) then
 		return
 	end
 	attempt(function()
 		vim.fn.mkdir(M.dir, "p")
 		-- Whether the output was still good and no compiler ran.
-		local function go(words, others)
-			local out = M.output(path, rustnames and words or vim.list_extend({ "mangled" }, words))
-			local function open()
-				when_normal(function()
-					running = false
-					show(win, out, path, lnum, root, others)
+		local function go(words, others, layout, alone)
+			local top = not alone and root or nil
+			local key = rustnames and words or vim.list_extend({ "mangled" }, words)
+			local out = M.output(path, rust and not top and vim.list_extend({ toolchain() }, key) or key)
+			local function open(file)
+				running = false
+				show(win, out, path, lnum, function(lines)
+					local files = {}
+					for _, name in ipairs(top and dependencies(file:gsub("%.s$", "") .. ".d") or {}) do
+						local at = vim.startswith(name, "/") and name or vim.fs.joinpath(workspace(top, layout), name)
+						files[#files + 1] = vim.uv.fs_realpath(at)
+					end
+					return reason(path, lines, lnum, top, args, words, others, files)
 				end)
 			end
 			-- Cargo knows when nothing changed. A lone file has only the record of what it was built from.
-			if not root and fresh(out) then
-				open()
+			if not top and fresh(out) then
+				when_normal(open)
 				return true
 			end
-			build(path, words, not root and raw or nil, function(file)
-				local from = root and { file } or dependencies(raw .. ".d")
+			local started = vim.uv.clock_gettime("realtime")
+			local function done(file)
+				local from = top and { file } or dependencies(raw .. ".d")
 				vim.uv.fs_unlink(raw .. ".d")
-				if root and fresh(out, from) then
-					return open()
+				if top and fresh(out, from) then
+					return when_normal(function()
+						open(file)
+					end)
 				end
-				local text = M.strip(assert(read(file)))
+				local current = top or not changed(from, started)
+				local stamps, text = vim.tbl_map(stamp, from), M.strip(assert(read(file)))
 				-- `named`: false when the names were to be demangled and could not be, so the next run tries again.
 				local function finish(final, named)
 					when_normal(function()
-						running = false
-						if save(final, out) and named ~= false then
-							remember(out, from)
+						if save(final, out) and named ~= false and current then
+							remember(out, stamps)
 						end
-						show(win, out, path, lnum, root, others)
+						open(file)
 					end)
 				end
-				if rustnames and vim.filetype.match({ filename = path }) == "rust" then
+				if rustnames and rust then
 					names(text, finish)
 				else
 					finish(text)
 				end
-			end)
+			end
+			build(path, words, not top and raw or nil, layout, alone, done)
 		end
-		if root and not chosen(args) then
+		if root and option((split(args)), chooses) then
+			go(args)
+		elseif root then
 			-- Cargo refuses a package with a library and a binary, and builds the wrong target for an example.
-			local ask = { "cargo", "metadata", "--no-deps", "--format-version", "1" }
-			start(ask, { cwd = root, text = true }, function(result)
-				local ok, metadata = pcall(vim.json.decode, result.stdout)
-				local manifest = vim.uv.fs_realpath(vim.fs.joinpath(root, "Cargo.toml"))
-				local file = vim.uv.fs_realpath(path) or path
-				local pick, others = {}, nil
-				if ok and result.code == 0 then
-					pick, others = M.target(file, metadata, manifest)
+			ask(root, args, function(layout)
+				if not layout then
+					return go(args)
 				end
-				go(vim.list_extend(pick, args), others)
+				local manifest = vim.uv.fs_realpath(vim.fs.joinpath(root, "Cargo.toml"))
+				local pick, others = M.target(path, layout, manifest)
+				if pick then
+					return go(vim.list_extend(pick, args), others, layout)
+				end
+				vim.notify("uops: building… with rustc alone, which takes no cargo options")
+				go(args, {}, nil, true)
 			end)
-		elseif go(args) then
+		elseif go(args, {}) then
 			return modified
 				and vim.notify("uops: this is the file on disk, without your unsaved changes", vim.log.levels.WARN)
 		end

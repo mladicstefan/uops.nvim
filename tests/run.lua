@@ -1405,6 +1405,7 @@ build.dir = vim.fs.joinpath(tmp, "out")
 vim.fn.mkdir(build.dir, "p")
 
 local cargo = "cargo rustc --release --message-format=json "
+local rustc = "rustc -O -C debuginfo=line-tables-only --emit asm --emit dep-info=o.s.d -o o.s "
 local cargo_flags = "-- --emit asm=o.s -C debuginfo=line-tables-only -C codegen-units=1"
 for _, case in ipairs({
 	{ crate, "", cargo .. cargo_flags, vim.fs.joinpath(tmp, "crate") },
@@ -1416,9 +1417,28 @@ for _, case in ipairs({
 		vim.fs.joinpath(tmp, "crate"),
 	},
 	{
-		loose,
-		"--test",
-		"rustc -O -C debuginfo=line-tables-only --emit asm --emit dep-info=o.s.d -o o.s --test " .. loose,
+		crate,
+		"+stable --profile fast",
+		"cargo +stable rustc --message-format=json --profile fast " .. cargo_flags,
+		vim.fs.joinpath(tmp, "crate"),
+	},
+	{ crate, "-r", "cargo rustc --message-format=json -r " .. cargo_flags, vim.fs.joinpath(tmp, "crate") },
+	{ loose, "--test", rustc .. "--edition=2021 --test " .. loose },
+	{ loose, "+stable -- --edition 2015", (rustc:gsub("rustc", "%0 +stable")) .. "--edition 2015 " .. loose },
+	{
+		write("no main.rs", "fn f() { if let Some(x) = o.filter(|v| *v > 3 && *v < 9) {} }"),
+		"",
+		rustc .. "--edition=2021 --crate-type=lib --crate-name=no_main " .. tmp .. "/no main.rs",
+	},
+	{
+		write("a-größe.rs", "fn f() {}"),
+		"--crate-type=cdylib",
+		rustc .. "--edition=2021 --crate-type=cdylib " .. tmp .. "/a-größe.rs",
+	},
+	{
+		write("my.prog.rs", '#![crate_type = "lib"]\n#![crate_name = "foo"]\nfn f() {}'),
+		"",
+		rustc .. "--edition=2021 " .. tmp .. "/my.prog.rs",
 	},
 	{ c, "-m32 -DN=1", "cc -O2 -g1 -S -o o.s -MMD -MF o.s.d -m32 -DN=1 " .. c },
 	{ "/a/b.cpp", "", false },
@@ -1431,60 +1451,85 @@ end
 
 do
 	local manifest = vim.uv.fs_realpath(vim.fs.joinpath(tmp, "crate/Cargo.toml"))
+	local at = vim.uv.fs_realpath(tmp)
 	local function package(targets)
 		for i, target in ipairs(targets) do
-			local kind, name, src = unpack(vim.split(target, " "))
-			targets[i] = { kind = { kind }, name = name, src_path = "/p/" .. src }
+			local kind, name, src, features = unpack(vim.split(target, " "))
+			targets[i] = {
+				kind = { kind },
+				name = name,
+				src_path = vim.fs.joinpath(at, "p", src),
+				["required-features"] = features and { features },
+			}
 		end
-		return {
-			packages = {
-				{ manifest_path = "/other/Cargo.toml", targets = {} },
-				{ manifest_path = manifest, targets = targets },
-			},
-		}
+		return targets
 	end
 	local function target(file, targets, from)
-		return table.concat(build.target("/p/" .. file, package(targets), from or manifest), " ")
+		local packages = {
+			{ manifest_path = "/other/Cargo.toml", targets = {} },
+			{ manifest_path = manifest, targets = package(targets) },
+			{
+				manifest_path = vim.fs.joinpath(tmp, "loose.rs"),
+				name = "app",
+				dependencies = { { path = vim.fs.joinpath(tmp, "crate") } },
+				targets = package({ "bin main src/x.rs" }),
+			},
+		}
+		local words, others = build.target(vim.fs.joinpath(at, "p", file), { packages = packages }, from or manifest)
+		return words and table.concat(words, " "), table.concat(others or {}, ",")
 	end
-	check(
-		"the other targets",
-		table.concat(
-			select(2, build.target("/p/src/lib.rs", package({ "lib m src/lib.rs", "bin a src/main.rs" }), manifest)),
-			","
-		),
-		"--bin a"
-	)
-	local asp = {
-		"lib asp src/lib.rs",
-		"bin asp04 src/bin/asp04.rs",
-		"bin tool src/bin/tool/main.rs",
-		"example demo examples/demo.rs",
-		"test it tests/it.rs",
-		"bench b benches/b.rs",
-		"custom-build build-script-build build.rs",
-	}
+	local _, others = target("src/lib.rs", { "lib m src/lib.rs", "bin a src/main.rs cli" })
+	check("the other targets", others, "--bin a --features cli,-p app --bin main")
+	_, others = target("src/main.rs", { "lib m src/lib.rs", "bin a src/main.rs", "bin b src/bin/b.rs" })
+	check("no other target uses the code of a binary", others, "")
+	write("p/src/cli.rs", "")
+	write("p/src/bin/one.rs", "")
+	write("p/src/bin/two.rs", "pub(crate) mod shared;")
+	write("p/tests/it.rs", '#[path = "../deep/helper.rs"]\nmod helper;')
 	for file, want in pairs({
 		["src/bin/asp04.rs"] = "--bin asp04",
 		["src/bin/tool/parse.rs"] = "--bin tool",
 		["src/lib.rs"] = "--lib",
 		["src/linkedlist.rs"] = "--lib",
+		["src/bin/shared.rs"] = "--bin two",
 		["examples/demo.rs"] = "--example demo",
+		["examples/gated.rs"] = "--example gated --features cli",
 		["tests/it.rs"] = "--test it",
 		["benches/b.rs"] = "--bench b",
-		["build.rs"] = "",
+		["deep/helper.rs"] = "--test it",
+		["build.rs"] = false,
+		["scripts/run.rs"] = "--lib",
 	}) do
-		check("target of " .. file, target(file, vim.deepcopy(asp)), want)
+		local targets = {
+			"lib asp src/lib.rs",
+			"bin asp04 src/bin/asp04.rs",
+			"bin one src/bin/one.rs",
+			"bin two src/bin/two.rs",
+			"bin tool src/bin/tool/main.rs",
+			"example demo examples/demo.rs",
+			"example gated examples/gated.rs cli",
+			"test it tests/it.rs",
+			"bench b benches/b.rs",
+			"custom-build build-script-build build.rs",
+		}
+		check("target of " .. file, target(file, targets) or false, want)
 	end
-	check("target in another package", target("src/lib.rs", vim.deepcopy(asp), "/elsewhere/Cargo.toml"), "")
-	check("one target needs no word", target("src/main.rs", { "bin a src/main.rs" }), "")
+	check("a file beside the first binary", target("shared/x.rs", { "bin a src/main.rs", "bin b src/b.rs" }), "--bin a")
+	check("target in another package", target("src/lib.rs", { "lib m src/lib.rs" }, "/elsewhere/Cargo.toml"), nil)
 	check(
 		"a proc macro is the library",
 		target("src/x.rs", { "proc-macro m src/lib.rs", "bin m src/main.rs" }),
 		"--lib"
 	)
-	check("main.rs beside lib.rs", target("src/main.rs", { "lib m src/lib.rs", "bin m src/main.rs" }), "--bin m")
-	local bins = { "bin a src/bin/a.rs", "bin b src/bin/b.rs" }
-	check("a module two binaries share", target("src/bin/util.rs", bins), "")
+	local both = { "lib m src/lib.rs", "bin m src/main.rs" }
+	check("main.rs beside lib.rs", target("src/main.rs", vim.list_slice(both)), "--bin m")
+	write("p/src/main.rs", "mod cli;\nmod link;\nfn main() {}")
+	check("a module of main.rs", target("src/cli.rs", vim.list_slice(both)), "--bin m")
+	write("p/src/lib.rs", "pub mod cli;")
+	check("a module of both", target("src/cli.rs", vim.list_slice(both)), "--lib")
+	write("elsewhere.rs", "")
+	vim.uv.fs_symlink(vim.fs.joinpath(tmp, "elsewhere.rs"), vim.fs.joinpath(tmp, "p/src/link.rs"))
+	check("a module that is a link", target("src/link.rs", vim.list_slice(both)), "--bin m")
 end
 
 check(
@@ -1511,6 +1556,8 @@ local full = stripped
 	:gsub('\t%.section\t"%.note', '\t.section\t.debug_str,"MS",@progbits,1\n.Linfo_string0:\n\t.asciz\t"y"\n%0')
 check("strip", build.strip(full), stripped)
 check("strip twice", build.strip(stripped), stripped)
+check("strip at both ends", build.strip("\t.section\t.debug_a\n1\n\t.bss\n2\n\t.section\t.debug_b\n3\n"), "\t.bss\n2\n")
+check("nothing to strip", build.strip("\n\nnop"), "\n\nnop")
 
 local mapped = vim.api.nvim_create_buf(false, true)
 vim.api.nvim_buf_set_lines(mapped, 0, -1, false, {
@@ -1571,7 +1618,8 @@ local function assemble(path, lnum, args, cached)
 	warned = {}
 	vim.cmd("Uops asm " .. (args or ""))
 	vim.wait(60000, function()
-		return vim.startswith(vim.api.nvim_buf_get_name(0), build.dir) or (warned[#warned] or building) ~= building
+		return vim.startswith(vim.api.nvim_buf_get_name(0), build.dir)
+			or not (warned[#warned] or building):find("building")
 	end, 5)
 	return table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n"), vim.api.nvim_buf_get_name(0)
 end
@@ -1612,6 +1660,120 @@ else
 	check("jump back", vim.api.nvim_buf_get_name(0) .. ":" .. vim.fn.line("."), loose .. ":4")
 	assemble(loose, 4, "-C lto=thin")
 	check("rustc several files", warned[#warned]:find("several assembly files", 1, true) ~= nil, true)
+
+	-- Without `main` the file is a library, whose functions nothing calls.
+	local body = [[
+pub fn generic<T: Copy>(t: T) -> T {
+    t
+}
+// the fn below is cold
+#[inline(never)]
+pub fn cold(
+    n: usize,
+) -> usize
+where
+    usize: Copy,
+{
+    fn nested(n: usize) -> usize {
+        n / 7
+    }
+    // like fn nested
+    nested(n) ^ %d
+}
+pub struct Unit;
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn works() {
+        assert_eq!(super::cold(9), 1);
+    }
+}
+#[inline(never)]
+pub fn last(n: usize) -> usize {
+    n ^ 3
+}
+pub fn after<T: Copy>(t: T) -> T {
+    t
+}]]
+	local parts = write("parts.rs", body:format(9))
+	local nine = assemble(parts, 16)
+	landed("a file without main", parts, 16)
+	check("a line with code gives no message", #warned, 1)
+	local unused = " (unused or inlined code needs :Uops asm -C link-dead-code; generic code needs a caller)"
+	for lnum, want in pairs({
+		[2] = ", showing line N" .. unused,
+		[4] = "",
+		[7] = "",
+		[12] = "",
+		[15] = "",
+		[18] = ", showing line N",
+		[23] = ", showing line N (test code needs :Uops asm --test)",
+		[31] = unused,
+	}) do
+		assemble(parts, lnum, nil, true)
+		local told = (warned[1] or ""):gsub("showing line %d+", "showing line N")
+		check(
+			"message on line " .. lnum,
+			told,
+			want == "" and "" or "uops: no instruction maps to line " .. lnum .. want
+		)
+	end
+	assemble(parts, 31, "-C link-dead-code", true)
+	check(
+		"the message does not repeat the words",
+		warned[2],
+		"uops: no instruction maps to line 31 (generic code needs a caller)"
+	)
+
+	local spawn, active = vim.system, nil
+	if vim.fn.executable("rustup") == 1 then
+		active = vim.fn.system({ "rustup", "show", "active-toolchain" }):match("^%S+")
+	end
+	vim.env.RUSTUP_TOOLCHAIN = active or "other"
+	local function again()
+		return compilers(function()
+			assemble(parts, 16, nil, true)
+		end)
+	end
+	check("another toolchain is another output", again() .. again(), "10")
+	vim.env.RUSTUP_TOOLCHAIN = nil
+	check("the first toolchain again", again(), 0)
+	-- An update of a toolchain changes a file in the directory of rustup.
+	local rustup = vim.env.RUSTUP_HOME or vim.fs.joinpath(vim.uv.os_homedir(), ".rustup")
+	vim.env.RUSTUP_HOME = vim.fs.dirname(vim.fs.dirname(write("rustup/update-hashes/nightly", "1")))
+	for _, name in ipairs({ "toolchains", "settings.toml" }) do
+		vim.uv.fs_symlink(vim.fs.joinpath(rustup, name), vim.fs.joinpath(tmp, "rustup", name))
+	end
+	local before = again() .. again()
+	write("rustup/update-hashes/nightly", "22")
+	check("an updated toolchain", before .. again(), "101")
+	vim.env.RUSTUP_HOME = rustup
+
+	vim.uv.fs_utime(parts, 1e9, 1e9)
+	assemble(parts, 16, nil, true)
+	write("parts.rs", body:format(7))
+	vim.uv.fs_utime(parts, 1e9, 1e9)
+	local seven = assemble(parts, 16, nil, true)
+	check("a change that keeps size and time is seen", seven ~= nine, true)
+	-- The compiler has read the file, and it is saved once more before the result is there.
+	vim.system = function(cmd, opts, done)
+		return spawn(
+			cmd,
+			opts,
+			vim.schedule_wrap(function(result)
+				write("parts.rs", body:format(9))
+				vim.system = spawn
+				done(result)
+			end)
+		)
+	end
+	write("parts.rs", body:format(7) .. "\n")
+	assemble(parts, 16, nil, true)
+	check("a file saved during its build is built again", assemble(parts, 16, nil, true) == nine, true)
+	vim.cmd("hide edit " .. tmp .. "/unsaved.rs")
+	warned = {}
+	vim.cmd("Uops asm")
+	check("a file that is not on disk", table.concat(warned, "\n"), "uops: save the file first, it is not on disk yet")
 
 	if vim.fn.executable("rustfilt") == 1 then
 		local generic = write(
@@ -1784,6 +1946,7 @@ else
 	})
 	assemble(crate, 3)
 	landed("unchanged output", crate, 4)
+	check("the next line of the same function needs no message", #warned, 1)
 	check("unchanged output is not written", vim.inspect(vim.uv.fs_stat(out).mtime), stamp)
 	check("unchanged output is not read", reads, 0)
 
@@ -1826,7 +1989,41 @@ else
 	end
 	check("cargo's file deleted", assemble(crate, 4) == first, true)
 	check("then the crate is compiled again", spawned, 4)
+
+	-- Before 1.100 cargo gives a cdylib no hash, and with a build directory of its own the file is not where it says.
+	write("dynamic/Cargo.toml", '[package]\nname = "dynamic"\nversion = "0.1.0"\n[lib]\ncrate-type = ["cdylib"]')
+	write("dynamic/.cargo/config.toml", '[build]\nbuild-dir = "inner"')
+	local dynamic = write("dynamic/src/lib.rs", "#[inline(never)]\npub fn f(n: usize) -> usize {\n    n ^ 5\n}")
+	spawned = 0
+	assemble(dynamic, 3, "-- -C link-dead-code")
+	landed("a cdylib", dynamic, 3)
+	check("a cdylib is compiled once", spawned, 1)
+	assemble(dynamic, 3, "--lib -- -C link-dead-code")
+	landed("a cdylib that is named", dynamic, 3)
+	check("a cdylib that is named is compiled once", spawned, 2)
 	vim.system = spawn
+
+	-- No target has the build script, and cargo cannot emit its assembly.
+	local script =
+		write("dynamic/build.rs", 'fn main() {\n    println!("cargo::rustc-env=N={}", std::env::args().count());\n}')
+	assemble(script, 2)
+	landed("a file in no target", script, 2)
+	check(
+		"a file in no target is reported",
+		warned[2],
+		"uops: building… with rustc alone, which takes no cargo options"
+	)
+
+	-- Every command fails, and only the words matter.
+	local commands = {}
+	vim.system = function(cmd, _, done)
+		commands[#commands + 1] = table.concat(cmd, " ", 1, 3)
+		commands[#commands] = commands[#commands] .. (cmd[7] and " " .. table.concat(cmd, " ", 7, 8) or "")
+		done({ code = 1, signal = 0, stdout = "", stderr = "" })
+	end
+	assemble(crate, 4, "+some --manifest-path other/Cargo.toml")
+	vim.system = spawn
+	check("cargo is asked with the same words", commands[2], "cargo +some metadata --manifest-path other/Cargo.toml")
 
 	profile('lto = "thin"')
 	assemble(crate, 4)
@@ -1840,7 +2037,8 @@ else
 	assemble(example, 4)
 	landed("example", example, 4)
 	assemble(example, 4, "--bin uops-test")
-	check("wrong target", warned[#warned]:find("needs --bin, --example or --test NAME", 1, true) ~= nil, true)
+	-- Its assembly was deleted above, so the plugin does not know what cargo read.
+	check("wrong target", warned[2], "uops: no instruction maps to line 4")
 
 	write("crate/src/main.rs", "fn main() {\n    nope();\n}")
 	assemble(crate, 2)
@@ -1851,12 +2049,25 @@ else
 
 	-- A library with binaries: cargo builds nothing unless told which target, so the file decides.
 	local uses = 'fn main() {\n    let n = std::env::args().count();\n\n    println!("{}", multi::triple(n));\n}'
-	write("multi/Cargo.toml", '[package]\nname = "multi"\nversion = "0.1.0"\nedition = "2021"')
+	local member = '[package]\nname = "%s"\nversion = "0.1.0"\nedition = "2021"\n%s'
+	write("multi/Cargo.toml", member:format("multi", '[workspace]\nmembers = ["user"]'))
+	write("multi/user/Cargo.toml", member:format("user", '[dependencies]\nmulti = { path = ".." }'))
+	-- From before it joined the workspace.
+	write("multi/user/Cargo.lock", "")
+	local user = write(
+		"multi/user/src/main.rs",
+		(uses:gsub("triple%(n%)", "times(n as u32)")) .. "\nfn unused() {\n    main()\n}"
+	)
 	local lib = write(
 		"multi/src/lib.rs",
 		"#[inline(never)]\npub fn triple(n: usize) -> usize {\n    n.wrapping_mul(3) ^ 5\n}\n"
-			.. "pub fn twice<T: std::ops::Add<Output = T> + Copy>(n: T) -> T {\n    n + n\n}"
+			.. "pub fn times<T: Into<u64>>(n: T) -> u64 {\n    (n.into() * 7) ^ 5\n}\npub mod imp;\n"
+			.. "#[test]\nfn works() {\n    assert_eq!(triple(std::env::args().count()), 1);\n}"
 	)
+	local scale =
+		"use crate::triple;\n#[inline(never)]\npub fn scale(n: usize) -> usize {\n    triple(n) ^ 9\n}\n#[allow(dead_code)]\nfn unused() {\n    scale(1);\n}"
+	local outside = write("multi/kernels/scale.rs", scale)
+	write("multi/src/imp.rs", '#[path = "../kernels/scale.rs"]\npub mod scale;')
 	local main = write("multi/src/main.rs", uses)
 	local other = write("multi/src/bin/other.rs", uses)
 	assemble(main, 4)
@@ -1869,14 +2080,88 @@ else
 	check(
 		"generic code names the other targets",
 		warned[#warned],
-		"uops: no instruction maps to line 6 (generic and inlined code is in the target that uses it;"
-			.. " try :Uops asm --bin multi, :Uops asm --bin other)"
+		"uops: no instruction maps to line 6 (unused or inlined code needs :Uops asm -- -C link-dead-code;"
+			.. " generic code needs a caller, maybe in :Uops asm --bin multi, :Uops asm --bin other,"
+			.. " :Uops asm -p user --bin user)"
 	)
+	assemble(lib, 6, "--release -- -C opt-level=1")
+	check(
+		"the message keeps the words",
+		warned[2]:match("needs (.-);"),
+		":Uops asm --release -- -C opt-level=1 -C link-dead-code"
+	)
+	assemble(lib, 11)
+	check("a unit test", warned[2], "uops: no instruction maps to line 11 (test code needs :Uops asm --profile bench)")
+	assemble(lib, 11, "--profile bench")
+	landed("a unit test as the message says", lib, 11)
+	assemble(lib, 11, "--release")
+	check(
+		"a unit test with a profile",
+		warned[2],
+		"uops: no instruction maps to line 11 (test code needs --profile bench and no other profile)"
+	)
+
+	assemble(outside, 4)
+	landed("a module outside src", outside, 4)
+	-- Its name goes through `..` in what cargo read.
+	assemble(outside, 8)
+	check("a module outside src is known", warned[2]:match("%((.-) needs"), "unused or inlined code")
+
+	local parse = write("multi/src/bin/tool/parse.rs", "pub fn parse(n: usize) -> usize {\n    n ^ 77\n}")
+	assemble(parse, 2)
+	check(
+		"a file that no target has",
+		warned[2],
+		"uops: no instruction maps to line 2 (parse.rs is not a file of this target)"
+	)
+	write(
+		"multi/src/bin/tool/main.rs",
+		'mod parse;\nfn main() {\n    println!("{}", parse::parse(std::env::args().count()));\n}'
+	)
+	assemble(parse, 2, nil, true)
+	landed("a target that was added", parse, 2)
+	-- The code of a member as another one uses it.
+	local count = 0
+	vim.system = function(cmd, ...)
+		count = count + 1
+		return spawn(cmd, ...)
+	end
+	assemble(lib, 6, "-p user --bin user")
+	vim.system = spawn
+	landed("a package that uses the library", lib, 6)
+	check("another package is compiled once", count, vim.fn.executable("rustfilt") == 1 and 2 or 1)
 	assemble(main, 4, "--bin other")
 	check(
 		"a named target is built",
-		warned[#warned]:find("needs --bin, --example or --test NAME", 1, true) ~= nil,
-		true
+		warned[2],
+		"uops: no instruction maps to line 4 (main.rs is not a file of this target)"
+	)
+	-- Without a linker's output the plugin does not find what cargo wrote, and has it compiled once more.
+	for _, args in ipairs({ "", "-- -C linker=true" }) do
+		assemble(user, 7, args)
+		check("a member's file " .. args, warned[2]:match("%((.-) needs"), "unused or inlined code")
+	end
+	count = 0
+	vim.system = function(cmd, ...)
+		count = count + (cmd[2] == "rustc" and 1 or 0)
+		return spawn(cmd, ...)
+	end
+	assemble(crate, 2, "--manifest-path=" .. tmp .. "/multi/Cargo.toml --bin other")
+	vim.system = spawn
+	check("another manifest is compiled once", count, 1)
+	local renamed = '\n[[bin]]\nname = "again"\npath = "src/bin/other.rs"'
+	write("multi/Cargo.toml", member:format("multi", '[workspace]\nmembers = ["user"]' .. renamed))
+	assemble(other, 4)
+	landed("a target that got another name", other, 4)
+	write("multi/user/src/main.rs", "fn main() {\n    nope();\n}")
+	assemble(user, 2)
+	entry = vim.iter(vim.fn.getqflist()):find(function(item)
+		return item.valid == 1
+	end)
+	check(
+		"error in a member",
+		entry and ("%s:%d"):format(vim.api.nvim_buf_get_name(entry.bufnr), entry.lnum),
+		user .. ":2"
 	)
 end
 
@@ -2253,6 +2538,28 @@ local function type_during(action)
 end
 child("vim.opt.rtp:prepend(...)", vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h:h"))
 child("require('uops.build').dir = ...; require('uops').setup({ uarch = {} })", build.dir)
+if vim.fn.executable("cargo") == 1 then
+	-- A message that is wider than the screen holds the result back until Enter is typed.
+	vim.iter(vim.fn.glob(build.dir .. "/build-*.from", true, true)):each(vim.fs.rm)
+	vim.rpcrequest(typing, "nvim_ui_attach", 80, 24, {})
+	child(
+		[[
+		vim.api.nvim_create_autocmd("BufWinEnter", { pattern = "*.s", callback = function()
+			vim.rpcnotify(1, "nvim_set_var", "result_opened", true)
+		end })
+		vim.cmd("silent edit " .. ... .. " | Uops asm")]],
+		vim.fs.joinpath(tmp, "dynamic/build.rs")
+	)
+	-- Only this request gets an answer while a prompt waits.
+	local mode
+	vim.wait(20000, function()
+		mode = vim.rpcrequest(typing, "nvim_get_mode").mode
+		return mode == "r" or vim.g.result_opened
+	end, 5)
+	check("no message holds the result back", mode, "n")
+	vim.rpcrequest(typing, "nvim_input", "<CR>")
+	vim.rpcrequest(typing, "nvim_ui_detach")
+end
 local during, typed = type_during(emit)
 check("typing goes on", during, "i1" .. c)
 check("typed text", typed, "hello there")
