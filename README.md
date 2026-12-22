@@ -206,8 +206,8 @@ the first fold stay visible.
 | `zR` / `zM` | Open / close all folds. |
 | `zi` | Turn folding off and on again in this window. |
 
-`/name` finds a function and opens it. `:Uops definition` opens the function it jumps to. A
-function stays open until you close it, also when you visit another file in the same window and
+`/name` finds a function and opens it. `:Uops definition` and `:Uops asm` open the function they go
+to. A function stays open until you close it, also when you visit another file in the same window and
 come back, and when you recompile and reload the file: open functions are remembered by name.
 
 Editing does not wait for the folds. They are rebuilt once, a moment after the last change.

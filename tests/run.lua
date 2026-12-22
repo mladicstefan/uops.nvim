@@ -936,6 +936,11 @@ local function landed(label, path, lnum)
 	check(label .. " opens the output", vim.startswith(vim.api.nvim_buf_get_name(0), build.dir), true)
 	check(label .. " cursor", at and ("%s:%d"):format(at.path, at.lnum) or false, path .. ":" .. lnum)
 	check(label .. " cursor is on an instruction", asm.parse(vim.fn.getline(row)) ~= nil, true)
+	vim.wait(1000, function()
+		return vim.fn.foldlevel(row) == 1 and vim.fn.foldclosed(row) == -1
+	end)
+	local level = tree.at(0, row) and 1 or 0
+	check(label .. " opens the function", vim.fn.foldlevel(row) .. " " .. vim.fn.foldclosed(row), level .. " -1")
 	check(label .. " filetype", vim.bo.filetype, "asm")
 	check(label .. " has no debug sections", vim.fn.search([[\.section\s\+"\?\.debug_]], "nw"), 0)
 end
@@ -963,6 +968,41 @@ else
 	check("cc opening line", warned[#warned], building)
 	assemble(odd, 1, "-g0")
 	check("filetype of short output with .ident", vim.bo.filetype, "asm")
+	check(
+		"no function is open without a line",
+		vim.wait(300, function()
+			return vim.fn.foldclosed(tree.functions(0)[1].first) == -1
+		end),
+		false
+	)
+
+	local function opened()
+		vim.wait(20)
+		return vim.iter(tree.functions(0))
+			:filter(function(fn)
+				return vim.fn.foldclosed(fn.first) == -1
+			end)
+			:map(function(fn)
+				return fn.name
+			end)
+			:join(" ")
+	end
+	local three =
+		"int one(int a) {\n%s\treturn a * 3;\n}\nint two(int a) {\n\treturn a * 5;\n}\nint six(int a) {\n\treturn a * 7;\n}\n// end"
+	local many = write("many.c", three:format(""))
+	assemble(many, 5)
+	landed("first build", many, 5)
+	check("first build opens one function", opened(), "two")
+	vim.cmd.redraw()
+	vim.wait(400)
+	write("many.c", three:format("\tfor (int i = 0; i < a; i++)\n\t\ta ^= a * i;\n"))
+	assemble(many, 10)
+	landed("second build", many, 10)
+	check("second build keeps the first function open", opened(), "two six")
+	vim.cmd.redraw()
+	vim.wait(400)
+	assemble(many, 12)
+	check("a line without code opens nothing", opened() .. vim.fn.line("."), "two six1")
 end
 
 if vim.fn.executable("cargo") == 0 then
