@@ -181,6 +181,7 @@ local function show(win, out, path, lnum, root)
 		end
 		local row = source.find(vim.api.nvim_get_current_buf(), path, lnum)
 		vim.api.nvim_win_set_cursor(0, { row or 1, 0 })
+		vim.cmd("normal! zv")
 		if not row then
 			local hint = root and " (a file of another target needs --bin, --example or --test NAME)" or ""
 			vim.notify(("uops: no instruction maps to line %d%s"):format(lnum, hint), vim.log.levels.WARN)

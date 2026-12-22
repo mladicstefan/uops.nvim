@@ -2,20 +2,25 @@ local M = {}
 
 local cache = {}
 
+function M.name(line)
+	local first = line:byte(1)
+	-- A label starts in column one; skipping indented lines keeps the scan fast on very large files.
+	-- Comments are skipped too: Clang writes block names such as `# %bb.0:` and `// %bb.0:` in column one.
+	if first and first ~= 9 and first ~= 32 and first ~= 35 and first ~= 59 then
+		local text = line:find("//", 1, true) and line:gsub("%s*//.*$", "") or line
+		return text:gsub("%s+[#;].*$", ""):match("^(%S.-):%s*$") or line:match("^([%w_.$@]+):")
+	end
+end
+
 local function labels(buf)
 	local tick = vim.api.nvim_buf_get_changedtick(buf)
 	local entry = cache[buf]
 	if not entry or entry.tick ~= tick then
 		entry = { tick = tick, rows = {} }
 		for row, line in ipairs(vim.api.nvim_buf_get_lines(buf, 0, -1, false)) do
-			local first = line:byte(1)
-			-- A label starts in column one; skipping indented lines keeps the scan fast on very large files.
-			if first and first ~= 9 and first ~= 32 then
-				local text = line:find("//", 1, true) and line:gsub("%s*//.*$", "") or line
-				local name = text:gsub("%s+[#;].*$", ""):match("^(%S.-):%s*$") or line:match("^([%w_.$@]+):")
-				if name and not entry.rows[name] then
-					entry.rows[name] = row
-				end
+			local name = M.name(line)
+			if name and not entry.rows[name] then
+				entry.rows[name] = row
 			end
 		end
 		cache[buf] = entry
@@ -47,6 +52,7 @@ function M.jump(buf, row, col)
 	if target then
 		vim.cmd("normal! m'")
 		vim.api.nvim_win_set_cursor(0, { target, 0 })
+		vim.cmd("normal! zv")
 	end
 	return target ~= nil
 end

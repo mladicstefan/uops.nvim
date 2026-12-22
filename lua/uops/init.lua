@@ -6,6 +6,7 @@ local data = require("uops.data")
 local forms = require("uops.forms")
 local labels = require("uops.labels")
 local source = require("uops.source")
+local tree = require("uops.tree")
 
 local M = {}
 
@@ -17,6 +18,7 @@ local config = {
 	inline = false,
 	inline_column = 48,
 	filetypes = { "asm", "nasm" },
+	tree = true,
 }
 local host, ready
 local brief = {}
@@ -281,6 +283,14 @@ local function map(buf, key, action, desc)
 	end
 end
 
+local function fold(buf, force)
+	if config.tree and vim.tbl_contains(config.filetypes, vim.bo[buf].filetype) then
+		for _, win in ipairs(vim.fn.win_findbuf(buf)) do
+			tree.apply(win, force)
+		end
+	end
+end
+
 local function attach(buf)
 	if not vim.api.nvim_buf_is_valid(buf) or not vim.tbl_contains(config.filetypes, vim.bo[buf].filetype) then
 		return
@@ -291,6 +301,7 @@ local function attach(buf)
 	if vim.b[buf].uops_inline == nil then
 		vim.b[buf].uops_inline = config.inline
 	end
+	fold(buf)
 	if not arm.detect(buf) then
 		warm()
 	end
@@ -302,6 +313,7 @@ function M.setup(opts)
 	vim.api.nvim_set_hl(0, "UopsInline", { default = true, link = "Comment" })
 	vim.api.nvim_set_decoration_provider(ns, {
 		on_win = function(_, _, buf)
+			tree.watch(buf)
 			return ready ~= nil and M.timed(buf)
 		end,
 		on_line = function(_, _, buf, row)
@@ -321,6 +333,19 @@ function M.setup(opts)
 			vim.schedule(function()
 				attach(ev.buf)
 			end)
+		end,
+	})
+	-- BufWinEnter folds a file before it is first drawn. A session then replaces the folds with the ones it saved.
+	vim.api.nvim_create_autocmd({ "BufWinEnter", "SessionLoadPost" }, {
+		group = "uops",
+		callback = function(ev)
+			fold(ev.buf, ev.event == "SessionLoadPost")
+		end,
+	})
+	vim.api.nvim_create_autocmd({ "BufDelete", "BufWipeout" }, {
+		group = "uops",
+		callback = function(ev)
+			tree.forget(ev.buf)
 		end,
 	})
 	local commands = {

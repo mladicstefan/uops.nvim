@@ -8,6 +8,7 @@ local data = require("uops.data")
 local forms = require("uops.forms")
 local labels = require("uops.labels")
 local source = require("uops.source")
+local tree = require("uops.tree")
 
 local lines = {
 	["\tmovq\t%rdi, %rax"] = "MOV_89 (R64, R64)",
@@ -218,6 +219,366 @@ vim.api.nvim_buf_set_lines(code, 0, -1, false, {
 })
 for row, want in pairs({ [4] = 7, [6] = 1, [8] = 3, [9] = 1, [10] = false, [11] = false, [13] = 12, [1] = false }) do
 	check("label row " .. row, labels.target(code, row, 1) or false, want)
+end
+
+do
+	local fixtures = {
+		llvm = {
+			text = {
+				'\t.file\t"t.c"',
+				'\t.section\t.rodata.cst16,"aM",@progbits,16',
+				".LCPI0_0:",
+				"\t.zero\t16,128",
+				'\t.section\t.text._ZN4main1f17h0a1b2c3d4e5f6a7bE,"ax",@progbits',
+				"_ZN4main1f17h0a1b2c3d4e5f6a7bE:         # @f",
+				".Lfunc_begin0:",
+				"\t.cfi_startproc",
+				"# %bb.0:",
+				"\tpushq\t%rbp",
+				".Ltmp12:",
+				"\tjne\t.LBB0_3",
+				"# %bb.1:",
+				"\tnop",
+				".LBB0_3:",
+				"\tretq",
+				".Lfunc_end0:",
+				'\t.section\t.gcc_except_table,"a",@progbits',
+				"GCC_except_table0:",
+				"\t.byte\t255",
+				"\t.text",
+				"_RNvCshc65oa5DHTx_1t4main:",
+				"\tcallq\t_ZN4main1f17h0a1b2c3d4e5f6a7bE",
+				"\tretq",
+				"\t.type\tstr.0,@object",
+				"str.0:",
+				'\t.ascii\t"hi"',
+				'\t.section\t.debug_info,"",@progbits',
+				".L__unnamed_1:",
+				"\t.long\t1",
+			},
+			folds = {
+				"2-5 data and debug  4 lines",
+				"6-17 _ZN4main1f17h0a1b2c3d4e5f6a7bE  4 insns",
+				"18-21 data and debug  4 lines",
+				"22-25 _RNvCshc65oa5DHTx_1t4main  2 insns",
+				"26-30 data and debug  5 lines",
+			},
+		},
+		-- GCC writes the jump table `.L4` between two halves of `sw`, and inline asm brings its own numeric labels.
+		gcc = {
+			text = {
+				"\t.text",
+				"sw:",
+				".LFB0:",
+				"\tjmp\t*.L4(,%rdi,8)",
+				"\t.section\t.rodata",
+				".L4:",
+				"\t.quad\t.L3",
+				"\t.text",
+				".L3:",
+				".LVL3:",
+				"#APP",
+				"1:",
+				"\tdec\t%eax",
+				"\tjnz\t1b",
+				"#NO_APP",
+				"\tret",
+				".LFE0:",
+				"\t.section\t.rodata.str1.1",
+				".LC0:",
+				'\t.string\t"hi"',
+				'\t.section\t.text.startup,"ax",@progbits',
+				"main:",
+				"    ret",
+				"\t.data",
+				"counter:",
+				"\t.long\t5",
+			},
+			folds = {
+				"2-17 sw  4 insns",
+				"18-21 data and debug  4 lines",
+				"22-24 main  1 insn",
+				"25-26 data and debug  2 lines",
+			},
+		},
+		demangled = {
+			text = {
+				"std::rt::lang_start::<()>:",
+				"\tjmp\t<str as core::fmt::Display>::fmt",
+				"<str as core::fmt::Display>::fmt:",
+				"\tje\t.LBB1_1",
+				"\tnop",
+				".LBB1_1:",
+				"\tretq",
+			},
+			folds = { "1-2 std::rt::lang_start::<()>  1 insn", "3-7 <str as core::fmt::Display>::fmt  3 insns" },
+		},
+		nasm = {
+			filetype = "nasm",
+			text = {
+				"; helper that adds:",
+				"section .data",
+				"arr:",
+				"\tdd 1, 2, 3",
+				"\tTIMES 4 db 0",
+				"section .bss",
+				"buf:",
+				"\tresb 64",
+				"    section .text",
+				"    global _start",
+				"_start:",
+				"\tmov eax, 1",
+				".loop:",
+				"\tdec eax",
+				"; note:",
+				"\tjnz .loop",
+			},
+			folds = { "2-10 data and debug  9 lines", "11-16 _start  3 insns" },
+		},
+		arm = {
+			text = { "add:", "// %bb.0:", "\tadd\tw0, w1, w0", "\tret" },
+			folds = { "1-4 add  2 insns" },
+		},
+		data = {
+			text = { '\t.file\t"d.c"', "\t.data", "table:", "\t.long\t1", "\t.long\t2" },
+			folds = { "3-5 data and debug  3 lines" },
+		},
+	}
+	local win = vim.api.nvim_get_current_win()
+	local function show(text)
+		local shown = vim.api.nvim_create_buf(true, true)
+		vim.api.nvim_buf_set_lines(shown, 0, -1, false, text)
+		vim.api.nvim_win_set_buf(win, shown)
+		return shown
+	end
+	local function folds()
+		local out, row = {}, 1
+		while row <= vim.fn.line("$") do
+			local last = vim.fn.foldclosedend(row)
+			if last > 0 then
+				out[#out + 1] = ("%d-%d %s"):format(row, last, vim.fn.foldtextresult(row))
+			end
+			row = math.max(row, last) + 1
+		end
+		return table.concat(out, "\n")
+	end
+	for name, fixture in pairs(fixtures) do
+		local shown = show(fixture.text)
+		vim.bo[shown].filetype = fixture.filetype or ""
+		tree.apply(win)
+		check("folds " .. name, folds(), table.concat(fixture.folds, "\n"))
+		local functions = {}
+		for _, fn in ipairs(tree.functions(shown)) do
+			functions[#functions + 1] = ("%d-%d %s  %d insn%s"):format(
+				fn.first,
+				fn.last,
+				fn.name,
+				fn.count,
+				fn.count == 1 and "" or "s"
+			)
+		end
+		local named = vim.tbl_filter(function(line)
+			return not line:find("data and debug", 1, true)
+		end, fixture.folds)
+		check("functions " .. name, table.concat(functions, "\n"), table.concat(named, "\n"))
+	end
+
+	local listing = show(fixtures.llvm.text)
+	check("function at a row", tree.at(listing, 12).name, "_ZN4main1f17h0a1b2c3d4e5f6a7bE")
+	check("no function at a data row", tree.at(listing, 19), nil)
+	tree.apply(win)
+	check("jump to a function", labels.jump(listing, 23, 1) and vim.fn.foldclosed(6), -1)
+	vim.cmd("normal! zM")
+	check("jump to a branch target", labels.jump(listing, 12, 1) and vim.fn.foldclosed(15), -1)
+	vim.cmd("26foldopen")
+	local kept = "2-5 data and debug  4 lines\n18-21 data and debug  4 lines\n22-25 _RNvCshc65oa5DHTx_1t4main  2 insns"
+	local other = show({ "fn main() {", "}" })
+	check("other buffer's foldtext", vim.wo.foldtext, "foldtext()")
+	check("other buffer has no folds", vim.fn.foldlevel(1), 0)
+	vim.api.nvim_win_set_buf(win, listing)
+	tree.apply(win)
+	check("open folds after another buffer", folds(), kept)
+	vim.cmd.split()
+	tree.apply(0)
+	check("open folds in a split", folds(), kept)
+	vim.cmd.close()
+	vim.api.nvim_buf_set_lines(listing, 22, 22, false, { "\tnop" })
+	tree.apply(win)
+	check("open folds after an edit", folds(), (kept:gsub("22%-25(.*)2 insns", "22-26%13 insns")))
+	vim.cmd("setlocal nofoldenable")
+	vim.api.nvim_buf_set_lines(listing, 22, 23, false, {})
+	tree.apply(win)
+	check("folding stays off after an edit", vim.wo.foldenable, false)
+	vim.cmd("setlocal foldenable")
+	check("open folds after an edit with folding off", folds(), kept)
+
+	-- A replacement of the whole text, with a different number of lines, keeps open what was open by name.
+	local function fn(name, size)
+		local text = { name .. ":" }
+		for i = 1, size do
+			text[i + 1] = "\tnop"
+		end
+		return text
+	end
+	local function program(...)
+		return vim.iter({ ... }):flatten():totable()
+	end
+	local built = show(program(fn("sw", 9), fn("cold", 5), fn("rd", 5), fn("fl", 5), fn("rd", 5)))
+	tree.apply(win)
+	vim.cmd("23foldopen")
+	tree.apply(win)
+	for size, want in pairs({
+		[40] = "1-41 sw  40 insns\n42-47 cold  5 insns\n48-53 rd  5 insns\n60-65 rd  5 insns",
+		[2] = "1-3 sw  2 insns\n4-9 cold  5 insns\n10-15 rd  5 insns\n22-27 rd  5 insns",
+	}) do
+		vim.api.nvim_buf_set_lines(
+			built,
+			0,
+			-1,
+			false,
+			program(fn("sw", size), fn("cold", 5), fn("rd", 5), fn("fl", 5), fn("rd", 5))
+		)
+		tree.apply(win)
+		check("open by name, sw with " .. size, folds(), want)
+	end
+	vim.cmd("normal! zR")
+	vim.cmd("22foldclose")
+	vim.api.nvim_buf_set_lines(built, 1, 2, false, {})
+	tree.apply(win)
+	check("functions with one name are told apart", folds(), "21-26 rd  5 insns")
+
+	local tall = {}
+	for i = 1, 40 do
+		vim.list_extend(tall, fn("f" .. i, 9))
+	end
+	local views = show(tall)
+	tree.apply(win)
+	vim.cmd("30split")
+	local below = vim.api.nvim_get_current_win()
+	for _, at in ipairs({ win, below }) do
+		vim.api.nvim_win_call(at, function()
+			vim.cmd("191foldopen")
+			vim.fn.cursor(195, 1)
+			vim.cmd("redraw | normal! 3\5")
+			vim.cmd.redraw()
+		end)
+	end
+	local function view(at)
+		return vim.api.nvim_win_call(at, function()
+			local now = vim.fn.winsaveview()
+			return now.topline .. " " .. now.lnum
+		end)
+	end
+	local before = { view(win), view(below) }
+	vim.api.nvim_buf_set_lines(views, 195, 196, false, { "\tret" })
+	tree.apply(win)
+	tree.apply(below)
+	check("view after a rebuild", view(win), before[1])
+	check("view of a second window after a rebuild", view(below), before[2])
+	vim.api.nvim_win_close(below, true)
+
+	-- A view with local options restores the folds and 'foldtext' that another process left.
+	vim.cmd("normal! zE")
+	vim.cmd("5,14fold")
+	vim.wo[win][0].foldtext = vim.wo.foldtext:gsub("%(%d+", "(1")
+	tree.apply(win)
+	check("folds of another process", vim.fn.foldclosedend(1) .. " " .. vim.fn.foldclosed(12), "10 11")
+
+	vim.cmd("1foldopen")
+	vim.wo[win][0].foldtext = "'mine'"
+	vim.api.nvim_buf_set_lines(views, 1, 2, false, {})
+	tree.apply(win)
+	check("the user's own foldtext", vim.wo.foldtext .. vim.fn.foldclosed(1), "'mine'-1")
+
+	show(fixtures.demangled.text)
+	tree.apply(win)
+	vim.wo[win][0].foldmethod = "indent"
+	vim.api.nvim_buf_set_lines(0, 1, 1, false, { "\tnop" })
+	tree.apply(win)
+	check("the user's own foldmethod", vim.wo.foldmethod, "indent")
+	show(fixtures.demangled.text)
+	vim.wo[win][0].diff = true
+	vim.wo[win][0].foldmethod = "diff"
+	tree.apply(win)
+	check("diff windows", vim.wo.foldmethod .. vim.wo.foldtext, "difffoldtext()")
+
+	-- Without data the plugin loads nothing, so setup() can run here offline.
+	data.get = function() end
+	local function open(filetype, enabled)
+		require("uops").setup({ uarch = "ZEN4", tree = enabled })
+		local shown = vim.api.nvim_create_buf(true, true)
+		vim.api.nvim_buf_set_lines(shown, 0, -1, false, fixtures.demangled.text)
+		vim.bo[shown].filetype = filetype
+		vim.api.nvim_win_set_buf(win, shown)
+		local early = folds()
+		vim.wait(20)
+		return early, folds()
+	end
+	vim.wo[win].foldmethod, vim.wo[win].foldlevel = "indent", 7
+	local early, late = open("asm", false)
+	check(
+		"tree = false",
+		early .. late .. vim.wo.foldmethod .. vim.wo.foldlevel .. vim.wo.foldtext,
+		"indent7foldtext()"
+	)
+	early, late = open("asm", true)
+	check("folded when first shown", early, table.concat(fixtures.demangled.folds, "\n"))
+	check("folded after attach", late, early)
+	open("rust", true)
+	check("other filetypes", vim.wo.foldmethod .. vim.wo.foldlevel, "indent7")
+	other = show(fixtures.demangled.text)
+	vim.bo[other].filetype = "asm"
+	vim.wait(20)
+	check("filetype set after the buffer is shown", folds(), early)
+	vim.cmd("normal! zE")
+	vim.cmd("2,5fold")
+	vim.api.nvim_exec_autocmds("SessionLoadPost", { buffer = other })
+	check("folds a session restored", folds(), early)
+
+	-- Edits: nothing scans until they stop, then one scan rebuilds the folds.
+	local scans, get_lines = 0, vim.api.nvim_buf_get_lines
+	vim.api.nvim_buf_get_lines = function(at, from, to, strict)
+		scans = scans + ((from == 0 and to == -1) and 1 or 0)
+		return get_lines(at, from, to, strict)
+	end
+	local function added()
+		return folds():find("new  1 insn", 1, true) ~= nil or vim.fn.foldlevel("$") == 1
+	end
+	vim.fn.cursor(1, 1)
+	for _, line in ipairs({ "new:", "\tret" }) do
+		vim.fn.append("$", line)
+		vim.cmd.redraw()
+	end
+	check("fold text while the folds are old", folds(), early)
+	check("no scan while editing", scans, 0)
+	local mode = vim.api.nvim_get_mode
+	vim.api.nvim_get_mode = function()
+		return { mode = "i" }
+	end
+	vim.wait(500)
+	check("no scan in insert mode", scans, 0)
+	vim.api.nvim_get_mode = mode
+	vim.wait(2000, added)
+	check("a function added by an edit", folds(), early .. "\n8-9 new  1 insn")
+	check("one scan for all edits", scans, 1)
+	vim.fn.append("$", { "typed:", "\tret" })
+	vim.fn.cursor("$", 1)
+	vim.cmd.redraw()
+	vim.wait(2000, function()
+		return vim.fn.foldlevel("$") == 1
+	end)
+	check("a function typed at the cursor stays open", vim.fn.foldlevel("$") .. vim.fn.foldclosed("$"), "1-1")
+	check("the others stay closed", folds(), early .. "\n8-9 new  1 insn")
+	vim.api.nvim_buf_get_lines = get_lines
+	vim.api.nvim_buf_delete(other, { force = true })
+	vim.wait(300)
+	check("nothing runs for a deleted buffer", vim.v.errmsg, "")
+
+	-- The later checks count what setup() does for each assembly buffer.
+	for _, info in ipairs(vim.fn.getbufinfo({ buflisted = 1 })) do
+		vim.api.nvim_buf_delete(info.bufnr, { force = true })
+	end
+	vim.cmd("set foldmethod& foldlevel&")
 end
 
 local function buffer(text)
@@ -575,6 +936,11 @@ local function landed(label, path, lnum)
 	check(label .. " opens the output", vim.startswith(vim.api.nvim_buf_get_name(0), build.dir), true)
 	check(label .. " cursor", at and ("%s:%d"):format(at.path, at.lnum) or false, path .. ":" .. lnum)
 	check(label .. " cursor is on an instruction", asm.parse(vim.fn.getline(row)) ~= nil, true)
+	vim.wait(1000, function()
+		return vim.fn.foldlevel(row) == 1 and vim.fn.foldclosed(row) == -1
+	end)
+	local level = tree.at(0, row) and 1 or 0
+	check(label .. " opens the function", vim.fn.foldlevel(row) .. " " .. vim.fn.foldclosed(row), level .. " -1")
 	check(label .. " filetype", vim.bo.filetype, "asm")
 	check(label .. " has no debug sections", vim.fn.search([[\.section\s\+"\?\.debug_]], "nw"), 0)
 end
@@ -602,6 +968,41 @@ else
 	check("cc opening line", warned[#warned], building)
 	assemble(odd, 1, "-g0")
 	check("filetype of short output with .ident", vim.bo.filetype, "asm")
+	check(
+		"no function is open without a line",
+		vim.wait(300, function()
+			return vim.fn.foldclosed(tree.functions(0)[1].first) == -1
+		end),
+		false
+	)
+
+	local function opened()
+		vim.wait(20)
+		return vim.iter(tree.functions(0))
+			:filter(function(fn)
+				return vim.fn.foldclosed(fn.first) == -1
+			end)
+			:map(function(fn)
+				return fn.name
+			end)
+			:join(" ")
+	end
+	local three =
+		"int one(int a) {\n%s\treturn a * 3;\n}\nint two(int a) {\n\treturn a * 5;\n}\nint six(int a) {\n\treturn a * 7;\n}\n// end"
+	local many = write("many.c", three:format(""))
+	assemble(many, 5)
+	landed("first build", many, 5)
+	check("first build opens one function", opened(), "two")
+	vim.cmd.redraw()
+	vim.wait(400)
+	write("many.c", three:format("\tfor (int i = 0; i < a; i++)\n\t\ta ^= a * i;\n"))
+	assemble(many, 10)
+	landed("second build", many, 10)
+	check("second build keeps the first function open", opened(), "two six")
+	vim.cmd.redraw()
+	vim.wait(400)
+	assemble(many, 12)
+	check("a line without code opens nothing", opened() .. vim.fn.line("."), "two six1")
 end
 
 if vim.fn.executable("cargo") == 0 then
