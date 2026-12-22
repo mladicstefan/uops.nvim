@@ -115,7 +115,8 @@ timings.
   came from the line under the cursor.
 - Disassembles a compiled program, library or object file and opens it the same way: one fold per
   function, with timings, hover and jumps.
-- Demangles Rust symbol names: `demo::collatz` instead of `_RNvCs81ahtH15XsZ_4demo7collatz`.
+- Demangles Rust and C++ symbol names: `demo::collatz` instead of `_RNvCs81ahtH15XsZ_4demo7collatz`
+  and `Foo::bar(int)` instead of `_ZN3Foo3barEi`.
 - Jumps from a call or branch to the label it names, including demangled names that a language
   server cannot follow.
 - Opens an assembly file as a list of its functions, one closed fold each, so you can find one
@@ -142,6 +143,8 @@ timings.
 - Optional: `cargo`, `rustc` and `cc` for [`:Uops asm`](#assembly-from-source)
 - Optional: [rustfilt](https://crates.io/crates/rustfilt) for readable Rust names, installed
   with `cargo install rustfilt`
+- Optional: `c++filt`, part of GNU binutils, or `llvm-cxxfilt`, part of LLVM, for readable C++
+  names
 - Optional: `llvm-objdump`, part of LLVM, for [`:Uops asm` on a compiled file](#compiled-files)
 - Optional: `claude` or another AI command for [`:Uops ai`](#send-to-ai)
 
@@ -216,9 +219,9 @@ ZEN4 ZEN5`.
 | `:Uops asm FILE [function ...]` | Disassemble a [compiled file](#compiled-files), or only the named functions of it. |
 | `:Uops ai [instruction]` | Send the function under the cursor, or the selected lines, to an AI command and show the reply. |
 | `:Uops definition` | Jump to the label named on the current line. |
-| `:Uops demangle` | Replace the mangled Rust names in the current buffer with readable ones. One undo restores them. |
+| `:Uops demangle` | Replace the mangled Rust and C++ names in the current buffer with readable ones. One undo restores them. |
 | `:Uops refresh` | Delete the cache so the next lookup fetches fresh data. |
-| `:checkhealth uops` | Check the requirements: Neovim, `curl`, the detected CPU, the cache, the compilers, rustfilt, llvm-objdump, the AI command, asm-lsp and its diagnostics setting. |
+| `:checkhealth uops` | Check the requirements: Neovim, `curl`, the detected CPU, the cache, the compilers, rustfilt, c++filt, llvm-objdump, the AI command, asm-lsp and its diagnostics setting. |
 
 `require("uops").hover()`, `require("uops").source()`, `require("uops").definition()`,
 `require("uops").inline()`, `require("uops").demangle()`,
@@ -300,8 +303,20 @@ leaves the names as the compiler wrote them. The names lose their hashes unless 
 would end up with the same name, as the instances of a generic function do with legacy mangling.
 The whole file then keeps the hashes, as in `core::ptr::drop_in_place::h0a1b2c3d4e5f6a7b`. A few
 names that not even hashes tell apart, such as two functions called `g` in two blocks of one
-function, stay mangled. Without `rustfilt`, or when it fails, all names stay mangled.
-`:Uops demangle` does the same to a file you built some other way.
+function, stay mangled. Without `rustfilt`, or when it fails, all Rust names stay mangled.
+`:Uops demangle` does the same to a file you built some other way, and to its C++ names.
+
+C++ names go through `c++filt`. `llvm-cxxfilt` gets the ones that `c++filt` does not know, such as
+functions with a concept from Clang, and all of them when `c++filt` is missing. These names stay
+mangled:
+
+- Names that would become the same text for two addresses, such as the destructors `_ZN3FooD0Ev`
+  and `_ZN3FooD2Ev` of one class, or two static variables called `n` in one function. A constructor
+  with two names for one address, as compilers usually write it, does become `Foo::Foo()`.
+- Section names such as `.text._ZN3Foo3barEi`. The name after them, of the group that the linker
+  merges, becomes readable, so `:Uops definition` still finds it.
+- The contents of strings, and file names.
+- Names with letters outside ASCII, and a few with a constraint such as `requires { a < b; }`.
 
 `:Uops asm` keeps its output in `stdpath("cache")/uops-asm`, one file per source file, arguments and
 `demangle` setting. A second run without changes opens that file again and does not demangle it a
@@ -537,10 +552,11 @@ untested.
 
 `:Uops definition` goes to the definition of the label named on the current line: the start of
 the function for a `call`, the block for a jump, the data for a `lea`. The cursor can be anywhere
-on the line. With several labels on one line, the one under the cursor is used. It works on
-mangled and demangled names, on local names such as `.LBB0_3`, and on the addresses in a
-disassembly. A name that is not defined in the file, such as a function in another crate, goes to
-the language server's `textDocument/definition`.
+on the line. With several labels on one line, the one under the cursor is used, otherwise the
+first. It works on mangled and demangled names, on local names such as `.LBB0_3` and `1b`, on a
+second name that `.set` gives an address, and on the addresses in a disassembly. A name that is not
+defined in the file, such as a function in another crate, goes to the language server's
+`textDocument/definition`.
 
 ## Inline timings
 
@@ -576,6 +592,10 @@ while n != 1 {
 ```
 
 Instructions the compiler generated without a source line, line 0 in the debug info, show none.
+
+Compilers can write a relative path such as `main.c`. With DWARF 5, the default of GCC and Clang,
+the assembly also names the directory the compiler ran in, and the plugin looks there first.
+Without it, as with `gcc -gdwarf-4`, the path is relative to the assembly file.
 
 ## Demangled output and asm-lsp errors
 
@@ -637,6 +657,10 @@ about.
 - The plugin maps a CPU that uops.info has not measured to the closest measured core where one
   exists, for example Raptor Lake to Alder Lake. Unknown CPUs need `uarch`.
 - The plugin does not support x87, gather or APX instructions.
+- uops.info measured 64-bit code. In the output of `-m32`, `push`, `pop` and jumps and calls
+  through a 32-bit register have no timings.
+- When inline assembly puts `lock` on a line of its own, the instruction on the next line shows the
+  timings without it.
 - The numbers are per instruction and say nothing about how a whole loop behaves. Use
   `llvm-mca` or a profiler for that.
 

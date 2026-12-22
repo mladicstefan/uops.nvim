@@ -141,7 +141,9 @@ function M.text()
 	if not fold then
 		return vim.fn.foldtext()
 	elseif fold.name then
-		local name, count = fold.name, ("  %s insn%s"):format(commas(fold.count), fold.count == 1 and "" or "s")
+		-- GCC quotes the names in Intel syntax.
+		local name, count =
+			fold.name:gsub('^"(.*)"$', "%1"), ("  %s insn%s"):format(commas(fold.count), fold.count == 1 and "" or "s")
 		local room = vim.api.nvim_win_get_width(0)
 			- vim.fn.getwininfo(vim.api.nvim_get_current_win())[1].textoff
 			- #count

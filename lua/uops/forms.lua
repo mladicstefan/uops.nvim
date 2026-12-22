@@ -28,7 +28,7 @@ local alias = {
 }
 local strings = { movs = true, stos = true, lods = true, scas = true, cmps = true }
 local shifts = { shl = true, shr = true, sar = true, rol = true, ror = true, rcl = true, rcr = true }
-local bits = { b = 8, w = 16, l = 32, q = 64 }
+local bits = { b = 8, w = 16, l = 32, q = 64, x = 128, y = 256, z = 512 }
 local flags = { LOCK = true, REPE = true, REPNE = true, Z = true }
 
 local function canon(mnemonic)
@@ -58,12 +58,17 @@ local function variants(insn)
 		list[#list + 1] = { key = name, ops = ops, width = bits[from], note = note }
 	end
 	local stem, suffix = mnemonic:match("^(%a%w-)([bwlq])$")
+	if not stem then
+		-- `vcvttpd2dqy`: the suffix gives the size of a vector in memory.
+		stem, suffix = mnemonic:match("^(v%w-)([xyz])$")
+	end
 	if stem then
 		name, note = renamed(stem)
 		list[#list + 1] = {
 			key = name,
 			ops = ops,
-			width = bits[suffix],
+			-- In `cvttsd2sil` the suffix is the size of the register, never of the memory.
+			width = not stem:find("2u?si$") and bits[suffix] or nil,
 			note = ("`%s` is `%s` with the AT&T size suffix `%s`: %d-bit operands.%s"):format(
 				mnemonic,
 				stem,
@@ -85,6 +90,12 @@ local function variants(insn)
 			ops = vim.list_extend(vim.list_extend({}, ops), { { kind = "imm" } }),
 			note = ("`%s` is `%s` with the comparison predicate as an immediate."):format(mnemonic, head .. tail),
 		}
+	end
+	if name == "xchg" and #ops == 2 and ops[2].kind == "mem" then
+		-- Both orders mean the same, and uops.info lists only the one with the memory operand first.
+		for _, v in ipairs(list) do
+			v.ops = { ops[2], ops[1] }
+		end
 	end
 	for _, v in ipairs(list) do
 		local mem = v.ops[2]

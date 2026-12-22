@@ -80,6 +80,24 @@ local lines = {
 	["\tleaq\tdemo::split::<'(', -5>(%rip), %rax"] = "LEA_R_D32 (R64)",
 	["\tleaq\tdemo::split::<'>', 1>(%rip), %rax"] = "LEA_R_D32 (R64)",
 	["std[228bdc9d2b636708]::rt::lang_start::<()>:"] = false,
+	-- GCC and Clang on C and C++, mangled and demangled.
+	["\tlea\trdx, 1[rax]"] = "LEA_B_D8 (R64)",
+	["\tlea\tr10, -144[rbp+rax*4]"] = "LEA_B_IS_D32 (R64)",
+	['\tlea\trax, "vtable for Foo<int, char>"[rip+16]'] = "LEA_R_D32 (R64)",
+	["\tlea\trax, name[abi:cxx11](int, char)[rip]"] = "LEA_R_D32 (R64)",
+	["\tlea\trax, [rip + name[abi:cxx11](int, char)]"] = "LEA_R_D32 (R64)",
+	["\tmov\tQWORD PTR [rax], OFFSET FLAT:vtable for Foo+16"] = "MOV (M64, I32)",
+	['\tcall\t[QWORD PTR "operator new(unsigned long)"@GOTPCREL[rip]]'] = "CALL_NEAR (M64)",
+	["\tcall\toperator new[](unsigned long)"] = "CALL_NEAR (Rel32)",
+	["\tleaq\tVec::operator,(int)(%rip), %rax"] = "LEA_R_D32 (R64)",
+	["\tleaq\tVec::operator<<(int, char)(%rip), %rax"] = "LEA_R_D32 (R64)",
+	["\tleaq\tf(std::map<int, char>, void (*)(int))::{lambda(int, char)#1}::operator()(int, char) const(%rip), %rax"] = "LEA_R_D32 (R64)",
+	["\tmovl\tf(int, char)::x(%rip), %eax"] = "MOV (R32, M32)",
+	["\tmovq\t$(anonymous namespace)::f(int, char), %rdi"] = "MOV (R64, I32)",
+	["\txchgq\t(%rsi), %rax"] = "XCHG (M64, R64)",
+	["\txchg\teax, DWORD PTR [rsi]"] = "XCHG (M32, R32)",
+	["\tcvttsd2sil\t(%rsi,%rax,8), %edx"] = "CVTTSD2SI (R32, M64)",
+	["\tvcvttpd2dqy\t(%rsi), %xmm0"] = "VCVTTPD2DQ (XMM, M256)",
 	["\tlea\trax, [rip + demo::split::<'%', 'F'>]"] = "LEA_R_D32 (R64)",
 	["std::rt::lang_start::<()>:"] = false,
 	["<str as core::fmt::Display>::fmt:"] = false,
@@ -227,6 +245,26 @@ vim.api.nvim_buf_set_lines(buf, 0, -1, false, {
 	"g:",
 	"\tretq",
 })
+local compiled_in = vim.fn.tempname()
+vim.fn.mkdir(compiled_in)
+vim.fn.writefile({}, compiled_in .. "/a.h")
+local dwarf5 = vim.api.nvim_create_buf(false, true)
+vim.api.nvim_buf_set_lines(dwarf5, 0, -1, false, {
+	('\t.file\t0 "%s" "a.c" md5 0x2d37635169b5729d5e759dcdde90891a'):format(compiled_in),
+	'\t.file\t1 "." "a.h" md5 0xd3f28af21f0a3f81b67672e20b174a97',
+	"f:",
+	"\t.loc 1 2 1 is_stmt 0 view .LVU3",
+	"\tnop",
+	"\t.loc\t0 3 1",
+	"\tnop",
+	'\t.file\t2 "../inc" "b.h"',
+	"\t.loc\t2 1 1",
+	"\tnop",
+})
+check("line in a file above the directory", source.find(dwarf5, vim.fs.dirname(compiled_in) .. "/inc/b.h", 1), 10)
+check("relative file in DWARF 5", source.locate(dwarf5, 5).path, vim.fs.normalize(compiled_in .. "/a.h"))
+check("missing file in DWARF 5", source.locate(dwarf5, 7).path, vim.fs.normalize(compiled_in .. "/a.c"))
+check("line in a DWARF 5 file", source.find(dwarf5, compiled_in .. "/a.h", 1), 5)
 for row, want in pairs({ [5] = "/src/app/main.rs:10:5", [8] = "/abs/lib.rs:7:3", [10] = false, [13] = false }) do
 	local at = source.locate(buf, row)
 	check("source row " .. row, at and ("%s:%d:%d"):format(at.path, at.lnum, at.col) or false, want)
@@ -264,6 +302,107 @@ vim.api.nvim_buf_set_lines(code, 0, -1, false, {
 for row, want in pairs({ [4] = 7, [6] = 1, [8] = 3, [9] = 1, [10] = false, [11] = false, [13] = 12, [1] = false }) do
 	check("label row " .. row, labels.target(code, row, 1) or false, want)
 end
+
+for _, line in ipairs({
+	"foo(int):",
+	"operator new(unsigned long):           # @operator new(unsigned long)",
+	"foo(int) = bar(int)",
+	"\trex64",
+}) do
+	check("no instruction in " .. line, asm.parse(line), nil)
+end
+
+check("alias of a destructor is no label", labels.name("A::~A() = A::~A()"), nil)
+
+-- The first label of a line with several, unless the cursor is on another one.
+local twosome = vim.api.nvim_create_buf(false, true)
+vim.api.nvim_buf_set_lines(twosome, 0, -1, false, { "f:", ".Lend_of_f:", "\t.size\tf, .Lend_of_f-f" })
+check("first label of a line", labels.target(twosome, 3, 1), 1)
+check("label under the cursor", labels.target(twosome, 3, 12), 2)
+check("first label of a line, by name", (labels.reference(twosome, 3, "f, .Lend_of_f-f")), "f")
+
+-- What GCC and Clang write around a name, and the names of C++. Each line is followed by the one it leads to.
+local cases = {
+	-- Two names for one address, a chain of them, and static data without a label.
+	{ "\tcall\t_ZN1AC1Ev", "_ZN1AC2Ev:" },
+	{ "\tcall\tlast", "_ZN1AC2Ev:" },
+	{ "\tcall\tclang_name", "_ZN1AC2Ev:" },
+	{ "\taddl\t$1, counter.0(%rip)", "\t.comm\tcounter.0,4,4" },
+	{ "\tcall\tB::B(int, char)", "B::B(long, char):" },
+	{ "\tmovq\t$_ZN1AC2Ev, 8(%rax)", "_ZN1AC2Ev:" },
+	{ "\tmov\tedi, OFFSET FLAT:_ZN1AC2Ev", "_ZN1AC2Ev:" },
+	{ "\tmovb\t$1, %fs:tls_flag@tpoff", "tls_flag:" },
+	{ '\tmov\tBYTE PTR fs:"quoted"@tpoff, 1', '"quoted":' },
+	-- `4:` in inline assembly is no name for the number.
+	{ "\tleaq\t4(%rax), %rcx", false },
+	{ "\tmov\teax, 4", false },
+	{ "\tjmp\t4f", "4:" },
+	-- A name in the parameters of another one, and names that only begin or end like a label.
+	{ "\tcall\tuse(f(int), foo)", false },
+	{ "\tcall\tfoo(foo)@PLT", false },
+	{ "\tcall\tf(int)@PLT", "f(int):" },
+	{ "\tcall\tf(int) const", false },
+	{ "\tjmp\tf(int) [clone .cold]", "f(int) [clone .cold]:" },
+	{ "\tjmp\tf(int) (.part.0)", false },
+	{ "\tjmp\tf(int) [clone .isra.0]", false },
+	{ "\tcall\tfoo[abi:v2]()", false },
+	{ "\tleaq\tguard variable for f(int)::x(%rip), %rax", false },
+	{ "\tleaq\tvtable for Foo+16(%rip), %rax", "vtable for Foo:" },
+	{ "\tlea\trax, vtable for Foo[rip+16]", "vtable for Foo:" },
+	{ "\tcall\tnon-virtual thunk to f(int)", false },
+	{ "\tcall\t(anonymous namespace)::f(int)", "(anonymous namespace)::f(int):" },
+	{
+		"\tcall\tm(int)::{lambda(int, char)#1}::operator()(int, char) const",
+		"m(int)::{lambda(int, char)#1}::operator()(int, char) const:",
+	},
+	{ "\tcallq\t*std::cout@GOTPCREL(%rip)", "std::cout:" },
+	{ "\tcall\tvoid g<int>(int) requires std::integral<int>", false },
+	{ "\tcall\t$_0::operator()() const", "$_0::operator()() const:" },
+	{ "\tcall\toperator new[](unsigned long)", "operator new[](unsigned long):" },
+	{ "\tcall\tVec::operator<(Vec const&) const", "Vec::operator<(Vec const&) const:" },
+	{ "\tcall\tVec::operator,(int)", "Vec::operator,(int):" },
+	{ "\tjmp\t*foo(,%rax,8)", "foo:" },
+	{ '\t.string\t"foo"', false },
+	{ "\t.set\tB::B(int, char),B::B(long, char)", "B::B(long, char):" },
+	{ "\t.quad\ttypeinfo for foo", false },
+	{ "\t.set\tlast,_ZN1AC1Ev", "_ZN1AC2Ev:" },
+	{ "\t.set\t_ZN1AC1Ev,_ZN1AC2Ev", "_ZN1AC2Ev:" },
+}
+local cxx = vim.tbl_map(function(case)
+	return case[1]
+end, cases)
+vim.list_extend(cxx, {
+	"clang_name = _ZN1AC2Ev",
+	"_ZN1AC2Ev:",
+	"\tret",
+	"\tret",
+	"\tret",
+	"\t.comm\tcounter.0,4,4",
+	"B::B(long, char):",
+	"\tret",
+	"tls_flag:",
+	'"quoted":',
+	"4:",
+	"foo:",
+	"f(int):",
+	"f(int) [clone .cold]:",
+	"vtable for Foo:",
+	"(anonymous namespace)::f(int):",
+	"m(int)::{lambda(int, char)#1}::operator()(int, char) const:",
+	"std::cout:",
+	"void g<int>(int):",
+	"$_0::operator()() const:",
+	"operator new[](unsigned long):",
+	"Vec::operator<(Vec const&) const:",
+	"Vec::operator,(int):",
+})
+local cbuf = vim.api.nvim_create_buf(false, true)
+vim.api.nvim_buf_set_lines(cbuf, 0, -1, false, cxx)
+for row, case in ipairs(cases) do
+	check("C++ reference " .. case[1], cxx[labels.target(cbuf, row, 1)] or false, case[2])
+end
+vim.api.nvim_buf_set_lines(cbuf, -1, -1, false, { "4:", "\tjb\t4b" })
+check("nearest numeric label", labels.target(cbuf, #cxx + 2, 1), #cxx + 1)
 
 -- Demangled `rustc` output, shortened: `dep::apply::<dep::mix>` is in another crate, and `usize`, `closure` and `core`
 -- are `#[no_mangle]` functions.
@@ -557,6 +696,10 @@ do
 		end, fixture.folds)
 		check("functions " .. name, table.concat(functions, "\n"), table.concat(named, "\n"))
 	end
+
+	show({ '"main":', "\txor\teax, eax", "\tret" })
+	tree.apply(win)
+	check("fold of a name that GCC quotes", vim.fn.foldtextresult(1), "main  2 insns")
 
 	local long = ("core::ptr::drop_in_place::<%s>"):format(("é"):rep(200))
 	show({ long .. ":", "\tret" })
@@ -1303,7 +1446,6 @@ else
 	}) do
 		check("demangle " .. name, table.concat(demangled(case[1]), "\n"), table.concat(case[2], "\n"))
 	end
-	check("rustfilt error", demangled({ "\255" }), "rustfilt failed (exit code 1)")
 
 	local function finish()
 		local tick, count = vim.b.changedtick, #warned
@@ -1376,7 +1518,7 @@ else
 	vim.bo.modified = false
 	vim.cmd("Uops demangle")
 	finish()
-	check("nothing to demangle", warned[#warned], "uops: no mangled Rust names in this buffer")
+	check("nothing to demangle", warned[#warned], "uops: no mangled names to replace in this buffer")
 	check("nothing to demangle changes nothing", vim.bo.modified, false)
 	for _, option in ipairs({ "readonly", "modifiable" }) do
 		vim.bo[option] = not vim.bo[option]
@@ -1384,6 +1526,122 @@ else
 		check("demangle with " .. option, warned[#warned], "uops: this buffer is read-only")
 		vim.bo[option] = not vim.bo[option]
 	end
+end
+
+if vim.fn.executable("c++filt") == 0 then
+	skip("c++filt")
+else
+	local function demangled(old)
+		local new
+		demangle.lines(old, function(...)
+			new = { ... }
+		end)
+		vim.wait(5000, function()
+			return new ~= nil
+		end, 1)
+		return table.concat(new[1], "\n"), new[2], new[3]
+	end
+	for name, case in pairs({
+		["C++ names"] = {
+			{
+				'\t.section\t.text._ZN3Foo3barEi,"axG",@progbits,_ZN3Foo3barEi,comdat',
+				"\t.type\t_ZN3Foo3barEi, @function",
+				"_ZN3Foo3barEi:",
+				"\tcall\t_ZlsRSoRK3Foo@PLT",
+				"\tmovq\t$_ZTV3Foo+16, (%rdi)",
+				"\tjmp\t_ZN3Foo3barEi.cold",
+				"\tcallq\t_ZNK3$_0clEv",
+				'\tcall\t"_Znwm"@PLT',
+				'\t.string\t"_ZN3Foo3barEi"',
+				'\t.file\t1 "_ZN3Foo3barEi"',
+			},
+			{
+				'\t.section\t.text._ZN3Foo3barEi,"axG",@progbits,Foo::bar(int),comdat',
+				"\t.type\tFoo::bar(int), @function",
+				"Foo::bar(int):",
+				"\tcall\toperator<<(std::basic_ostream<char, std::char_traits<char> >&, Foo const&)@PLT",
+				"\tmovq\t$vtable for Foo+16, (%rdi)",
+				"\tjmp\tFoo::bar(int) [clone .cold]",
+				"\tcallq\t$_0::operator()() const",
+				'\tcall\t"operator new(unsigned long)"@PLT',
+				'\t.string\t"_ZN3Foo3barEi"',
+				'\t.file\t1 "_ZN3Foo3barEi"',
+			},
+		},
+		-- Two destructors of one class, two statics of one name in one function, and a constructor defined elsewhere.
+		["C++ names that would be equal"] = {
+			{
+				"_ZN3FooD0Ev:",
+				"_ZN3FooD2Ev:",
+				"\t.comm\t_ZZ1fvE1x,4,4",
+				'"_ZZ1fvE1x_0":',
+				"_ZN3BarC2Ev:",
+				"\tcall\t_ZN3BarC1Ev",
+				"\tcall\t_ZN3FooD1Ev",
+				"_Z1gv:",
+			},
+			{
+				"_ZN3FooD0Ev:",
+				"_ZN3FooD2Ev:",
+				"\t.comm\t_ZZ1fvE1x,4,4",
+				'"_ZZ1fvE1x_0":',
+				"_ZN3BarC2Ev:",
+				"\tcall\t_ZN3BarC1Ev",
+				"\tcall\t_ZN3FooD1Ev",
+				"g():",
+			},
+		},
+		["two C++ names for one address"] = {
+			{ "_ZN3BarC2Ev:", "\t.set\t_ZN3BarC1Ev,_ZN3BarC2Ev", "\tcall\t_ZN3BarC1Ev" },
+			{ "Bar::Bar():", "\t.set\tBar::Bar(),Bar::Bar()", "\tcall\tBar::Bar()" },
+		},
+	}) do
+		check("demangle " .. name, (demangled(case[1])), table.concat(case[2], "\n"))
+	end
+	if vim.fn.executable("rustfilt") == 1 then
+		check(
+			"Rust and C++ names in one file",
+			(demangled({ "_ZN4demo4main17h926b88e422323937E:", "\tcall\t_ZN3Foo3barEi" })),
+			"demo::main:\n\tcall\tFoo::bar(int)"
+		)
+	end
+
+	local spawn, limit, script = vim.system, demangle.timeout, nil
+	vim.system = function(cmd, ...)
+		cmd = cmd[4] == "c++filt" and { "sh", "-c", ('{ %s; } > "$1"'):format(script), cmd[4], cmd[5] } or cmd
+		return spawn(cmd, ...)
+	end
+	demangle.timeout = 200
+	for command, want in pairs({
+		["kill -9 $$"] = "c++filt failed (signal 9)",
+		["exit 3"] = "c++filt failed (exit code 3)",
+		["exit 0"] = "c++filt gave no usable output",
+		["echo x"] = "c++filt gave no usable output",
+		["echo x; echo y"] = "c++filt gave no usable output",
+		["exec sleep 3"] = "c++filt did not finish in 0.2 s",
+	}) do
+		script = command
+		local text, err = demangled({ "_Z1gv:" })
+		check("c++filt with " .. script, text .. " " .. tostring(err), "_Z1gv: " .. want)
+	end
+	demangle.timeout = limit
+	-- As in `reference temporary #0 for x`.
+	script = [[printf 'uops\na #0 b\nx //y\n']]
+	check("a C++ name with a comment in it", (demangled({ "_Z1:", "_Z2:" })), "_Z1:\n_Z2:")
+	if vim.fn.executable("llvm-cxxfilt") == 0 then
+		skip("llvm-cxxfilt")
+	else
+		script = "cat"
+		check("llvm-cxxfilt gets what c++filt does not know", (demangled({ "_Z1gv:" })), "g():")
+	end
+	vim.system = spawn
+	local path = vim.env.PATH
+	vim.env.PATH = "/missing"
+	local text, err, missing = demangled({ "_Z1gv:" })
+	vim.env.PATH = path
+	check("without c++filt the names stay", text, "_Z1gv:")
+	check("missing c++filt", err, "c++filt not found, C++ names stay mangled (install binutils or LLVM)")
+	check("missing c++filt is not a failure", missing, true)
 end
 
 local tmp = vim.fn.tempname()
@@ -2372,12 +2630,12 @@ for _ = 1, 2 do
 	check("without rustfilt the names stay", text:find("_ZN4demo4main17h926b88e422323937E:", 1, true) ~= nil, true)
 	vim.list_extend(seen, warned)
 end
-local missing = "uops: rustfilt not found, names stay mangled (cargo install rustfilt)"
+local missing = "uops: rustfilt not found, Rust names stay mangled (cargo install rustfilt)"
 local notices = vim.tbl_filter(function(text)
 	return text == missing
 end, seen)
 vim.cmd("Uops demangle")
-check("demangle without rustfilt", warned[#warned], "uops: rustfilt not found (cargo install rustfilt)")
+check("demangle without rustfilt", warned[#warned], missing)
 vim.env.PATH = env_path
 -- On a machine with rustc but without rustfilt, an earlier test has shown the message already.
 local fresh = vim.fn.executable("rustfilt") == 1 or vim.fn.executable("rustc") == 0
@@ -3057,6 +3315,23 @@ check(
 	}, "\n")
 )
 check(
+	"ai names what GCC refers to",
+	references({
+		'\tmov\trax, QWORD PTR "stdout"@GOTPCREL[rip]',
+		"\tlea\trax, environ[rip]",
+		"\tmovl\tcounter@GOT(%ebx), %eax",
+		'\tcall\t[QWORD PTR "puts"@GOTPCREL[rip]]',
+		"\tcall\tf(int, char)@PLT",
+	}),
+	table.concat({
+		'- `"stdout"`: not defined in this file',
+		"- `environ`: not defined in this file",
+		"- `counter`: not defined in this file",
+		'- `"puts"`: not defined in this file',
+		"- `f(int, char)`: not defined in this file",
+	}, "\n")
+)
+check(
 	"ai finds a label in an operand",
 	references({
 		"\tjmpq\t*.LJTI0_0(,%rax,8)",
@@ -3502,6 +3777,11 @@ end
 use(false)
 require("uops.health").check()
 has("health clipboard", table.concat(reported, "\n"), "info `ai_command` is false")
+local search_path = vim.env.PATH
+vim.env.PATH, reported = "/missing", {}
+require("uops.health").check()
+vim.env.PATH = search_path
+has("health without c++filt", table.concat(reported, "\n"), "warn c++filt not found: C++ names stay mangled")
 
 vim.fs.rm(tmp, { recursive = true })
 

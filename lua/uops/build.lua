@@ -324,16 +324,16 @@ local function dependencies(file)
 end
 
 local function names(text, cb)
-	if vim.fn.executable("rustfilt") == 0 then
-		vim.notify_once("uops: rustfilt not found, names stay mangled (cargo install rustfilt)", vim.log.levels.WARN)
-		return cb(text, false)
-	end
-	demangle.lines(vim.split(text, "\n", { plain = true }), function(lines, err)
+	demangle.lines(vim.split(text, "\n", { plain = true }), function(lines, err, missing)
 		if err then
-			vim.notify("uops: " .. err, vim.log.levels.ERROR)
+			local notify, level = vim.notify, vim.log.levels.ERROR
+			if missing then
+				notify, level = vim.notify_once, vim.log.levels.WARN
+			end
+			notify("uops: " .. err, level)
 		end
 		attempt(function()
-			cb(lines and table.concat(lines, "\n") or text, lines ~= nil)
+			cb(table.concat(lines, "\n"), not err)
 		end)
 	end)
 end

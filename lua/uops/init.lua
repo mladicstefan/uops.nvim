@@ -357,8 +357,12 @@ local function symbol(insn, text, isarm)
 	elseif (insn.mnemonic:find("^j") or insn.mnemonic:find("^call")) and (insn.ops[1] or {}).kind == "rel" then
 		name = text:gsub("^short%s+", ""):gsub("^near%s+", "")
 	else
+		-- `x(%rip)`, `x@GOT(%ebx)` and the same in the Intel syntax of GCC, `DWORD PTR x[rip]`; Clang writes `[rip + x]`.
 		local before = text:match("^%*?(.-)%(%%rip%)")
-		name = before and before:gsub("^.*[%%$]%w+,%s*", "") or text:match("%[rip %+ (.*)%]")
+			or text:match("^%*?(.-)@GOT%w*[%(%[]")
+			or text:match("^(.-)%[rip[%]+]")
+		name = before and before:gsub("^.*[%%$]%w+,%s*", ""):gsub("^.*PTR%s+", ""):gsub("^%w+,%s*", "")
+			or text:match("%[rip %+ (.*)%]")
 	end
 	return name and name:gsub("@%w+$", ""):gsub("[+-]%w+$", "")
 end
