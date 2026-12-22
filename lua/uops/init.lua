@@ -331,8 +331,10 @@ function M.setup(opts)
 		refresh = M.refresh,
 	}
 	for name, run in pairs(commands) do
-		-- These take no words from the command line: `inline` would store them as its new state.
-		commands[name] = function()
+		commands[name] = function(args)
+			if #args > 0 then
+				return vim.notify(("uops: %s takes no arguments"):format(name), vim.log.levels.ERROR)
+			end
 			run()
 		end
 	end
@@ -348,8 +350,13 @@ function M.setup(opts)
 		nargs = "*",
 		range = true,
 		complete = function(lead, line, pos)
-			if not line:sub(1, pos):find("Uops%s+%S*$") then
-				return vim.fn.getcompletion(lead, "file")
+			local typed = line:sub(1, pos)
+			if typed:find("%f[%a]Uo?p?s?%s+asm%s") then
+				return vim.tbl_map(function(file)
+					return (file:gsub("[\\ ]", "\\%0"))
+				end, vim.fn.getcompletion(lead, "file"))
+			elseif not typed:find("%f[%a]Uo?p?s?%s+%S*$") then
+				return {}
 			end
 			return vim.tbl_filter(function(name)
 				return vim.startswith(name, lead)

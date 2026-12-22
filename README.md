@@ -136,7 +136,8 @@ them, for your own mappings.
 `:Uops asm` in a Rust or C file compiles that file in the background, opens the assembly in the same
 window and puts the cursor on the first instruction that came from the line you were on. A line that
 produced no code goes to the next one that did. Ctrl-O returns to the source. The file on disk is
-what gets built, so save first. Compiler errors go to the quickfix list.
+what gets built, so save first. Compiler errors go to the quickfix list. If you are typing when the
+build ends, the result opens once you are back in normal mode.
 
 | File | Command |
 |------|---------|
@@ -156,15 +157,26 @@ Without a `Cargo.toml` every word goes straight to `rustc` or `cc`, so leave the
 `:Uops asm -C target-cpu=native`.
 
 A package with both a library and a binary fails with "extra arguments to `rustc` can only be passed
-to one target". Name the one you want: `:Uops asm --lib` or `:Uops asm --bin NAME`.
+to one target". Name the one you want: `:Uops asm --lib` or `:Uops asm --bin NAME`. A file that is
+not part of the default target needs the same: `--example NAME` or `--test NAME`. Without it the
+default target opens and the message says that no instruction maps to your line.
+
+With link-time optimisation (`lto` in the release profile) or several codegen units rustc writes
+several assembly files, which cannot be shown as one. For a crate with `lto = "thin"`, use
+`:Uops asm --config profile.release.lto=false`.
 
 The build carries line tables only (`-C debuginfo=line-tables-only`, `-g1` for C), and the
 `.debug_*` sections are removed before the file opens, which keeps it small and the language server
 fast. Crates are built with `codegen-units=1` to get one file, so inlining can differ slightly from
-your normal release build.
+your normal release build. This build also replaces `target/release/NAME` until the next
+`cargo build --release`.
 
-The output is written to `stdpath("cache")/uops-asm`, one file per source file and arguments. When
-nothing changed, cargo skips the build and the file opens at once.
+The output is written to `stdpath("cache")/uops-asm`, one file per source file and arguments, and
+replaced on every run. When nothing changed, cargo skips the build and the file opens at once.
+
+Neovim takes some short `.s` files for VAX assembly (filetype `vmasm`), and the plugin does not
+attach to those. `:Uops asm` corrects that for its own output; for files you open by hand, set
+`vim.g.asmsyntax = "asm"`.
 
 ## Labels
 
