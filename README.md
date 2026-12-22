@@ -252,15 +252,14 @@ function, stay mangled. Without `rustfilt`, or when it fails, all names stay man
 
 `:Uops asm` keeps its output in `stdpath("cache")/uops-asm`, one file per source file, arguments and
 `demangle` setting. A second run without changes opens that file again and does not demangle it a
-second time. For a crate, cargo decides whether anything changed. Cargo compares modification times,
-so it does not see a file that you replaced with an older one, as `mv` and `rsync -a` can do. The
-plugin notices that for the files of the target it builds, but not for those of a dependency, the
-package's own library included when you build a binary. `touch` such a file to build it again. A
-file without a `Cargo.toml` is compiled again only when it changed, or a file it pulls in with `mod`
-or `#include` did, or you changed the Rust toolchain. A new C compiler alone does not rebuild such a
-file, and neither does a changed environment variable that the code reads with `env!`, so save the
-file to build it again. If you edited the opened assembly without saving, or ran `:Uops demangle` on
-it, your version stays and a message says so. `:e!` and another `:Uops asm` bring the build back.
+second time. For a crate, cargo decides whether anything changed. Like `cargo build`, that misses a
+source file you replaced with an older copy, as `mv` and `rsync -a` do. Save the file to build it
+again. A file without a `Cargo.toml` is compiled again only when it changed, or a file it pulls in
+with `mod` or `#include` did, or you changed the Rust toolchain. A new C compiler alone does not
+rebuild such a file, and neither does a changed environment variable that the code reads with
+`env!`, so save the file to build it again. If you edited the opened assembly without saving, or ran
+`:Uops demangle` on it, your version stays and a message says so. `:e!` and another `:Uops asm`
+bring the build back.
 
 Neovim takes some short `.s` files for VAX assembly and gives them the filetype `vmasm`. The
 plugin does not attach to those. `:Uops asm` corrects that for its own output. For files you open

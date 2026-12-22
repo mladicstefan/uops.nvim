@@ -1670,7 +1670,10 @@ pub fn generic<T: Copy>(t: T) -> T {
 #[inline(never)]
 pub fn cold(
     n: usize,
-) -> usize {
+) -> usize
+where
+    usize: Copy,
+{
     fn nested(n: usize) -> usize {
         n / 7
     }
@@ -1693,19 +1696,19 @@ pub fn after<T: Copy>(t: T) -> T {
     t
 }]]
 	local parts = write("parts.rs", body:format(9))
-	local nine = assemble(parts, 13)
-	landed("a file without main", parts, 13)
+	local nine = assemble(parts, 16)
+	landed("a file without main", parts, 16)
 	check("a line with code gives no message", #warned, 1)
 	local unused = " (unused or inlined code needs :Uops asm -C link-dead-code; generic code needs a caller)"
 	for lnum, want in pairs({
 		[2] = ", showing line N" .. unused,
 		[4] = "",
 		[7] = "",
-		[9] = "",
 		[12] = "",
-		[15] = ", showing line N",
-		[20] = ", showing line N (test code needs :Uops asm --test)",
-		[28] = unused,
+		[15] = "",
+		[18] = ", showing line N",
+		[23] = ", showing line N (test code needs :Uops asm --test)",
+		[31] = unused,
 	}) do
 		assemble(parts, lnum, nil, true)
 		local told = (warned[1] or ""):gsub("showing line %d+", "showing line N")
@@ -1715,11 +1718,11 @@ pub fn after<T: Copy>(t: T) -> T {
 			want == "" and "" or "uops: no instruction maps to line " .. lnum .. want
 		)
 	end
-	assemble(parts, 28, "-C link-dead-code", true)
+	assemble(parts, 31, "-C link-dead-code", true)
 	check(
 		"the message does not repeat the words",
 		warned[2],
-		"uops: no instruction maps to line 28 (generic code needs a caller)"
+		"uops: no instruction maps to line 31 (generic code needs a caller)"
 	)
 
 	local spawn, active = vim.system, nil
@@ -1729,7 +1732,7 @@ pub fn after<T: Copy>(t: T) -> T {
 	vim.env.RUSTUP_TOOLCHAIN = active or "other"
 	local function again()
 		return compilers(function()
-			assemble(parts, 13, nil, true)
+			assemble(parts, 16, nil, true)
 		end)
 	end
 	check("another toolchain is another output", again() .. again(), "10")
@@ -1747,10 +1750,10 @@ pub fn after<T: Copy>(t: T) -> T {
 	vim.env.RUSTUP_HOME = rustup
 
 	vim.uv.fs_utime(parts, 1e9, 1e9)
-	assemble(parts, 13, nil, true)
+	assemble(parts, 16, nil, true)
 	write("parts.rs", body:format(7))
 	vim.uv.fs_utime(parts, 1e9, 1e9)
-	local seven = assemble(parts, 13, nil, true)
+	local seven = assemble(parts, 16, nil, true)
 	check("a change that keeps size and time is seen", seven ~= nine, true)
 	-- The compiler has read the file, and it is saved once more before the result is there.
 	vim.system = function(cmd, opts, done)
@@ -1765,8 +1768,8 @@ pub fn after<T: Copy>(t: T) -> T {
 		)
 	end
 	write("parts.rs", body:format(7) .. "\n")
-	assemble(parts, 13, nil, true)
-	check("a file saved during its build is built again", assemble(parts, 13, nil, true) == nine, true)
+	assemble(parts, 16, nil, true)
+	check("a file saved during its build is built again", assemble(parts, 16, nil, true) == nine, true)
 	vim.cmd("hide edit " .. tmp .. "/unsaved.rs")
 	warned = {}
 	vim.cmd("Uops asm")
@@ -1976,17 +1979,6 @@ else
 	filtered = 0
 	check("an unchanged crate opens the same", assemble(crate, 4, nil, true) == first, true)
 	check("an unchanged crate is not demangled again", spawned .. " " .. filtered, "2 0")
-	-- Cargo takes a file with an older time for unchanged.
-	write("crate/src/main.rs", (program:gsub("n %* 3", "n * 5")))
-	vim.uv.fs_utime(crate, 1e9, 1e9)
-	local older = assemble(crate, 4, nil, true)
-	check("a file put back with an older time", older ~= first, true)
-	spawned = 0
-	check("then nothing changed", assemble(crate, 4, nil, true) == older and spawned, 1)
-	write("crate/src/main.rs", program)
-
-	assemble(crate, 4)
-	spawned = 2
 	local dir = vim.fs.joinpath(tmp, "crate/target")
 	for _, file in
 		ipairs(vim.fs.find(function(name)
@@ -2019,7 +2011,7 @@ else
 	check(
 		"a file in no target is reported",
 		warned[2],
-		"uops: building… build.rs is in no target: rustc builds it alone and takes no cargo options"
+		"uops: building… with rustc alone, which takes no cargo options"
 	)
 
 	-- Every command fails, and only the words matter.
@@ -2031,7 +2023,7 @@ else
 	end
 	assemble(crate, 4, "+some --manifest-path other/Cargo.toml")
 	vim.system = spawn
-	check("cargo is asked with the same words", commands[1], "cargo +some metadata --manifest-path other/Cargo.toml")
+	check("cargo is asked with the same words", commands[2], "cargo +some metadata --manifest-path other/Cargo.toml")
 
 	profile('lto = "thin"')
 	assemble(crate, 4)
@@ -2072,9 +2064,10 @@ else
 			.. "pub fn times<T: Into<u64>>(n: T) -> u64 {\n    (n.into() * 7) ^ 5\n}\npub mod imp;\n"
 			.. "#[test]\nfn works() {\n    assert_eq!(triple(std::env::args().count()), 1);\n}"
 	)
-	local scale = "use crate::triple;\n#[inline(never)]\npub fn scale(n: usize) -> usize {\n    triple(n) ^ %d\n}"
-	local outside = write("multi/kernels/scale.rs", scale:format(1001))
-	local imp = write("multi/src/imp.rs", '#[path = "../kernels/scale.rs"]\npub mod scale;')
+	local scale =
+		"use crate::triple;\n#[inline(never)]\npub fn scale(n: usize) -> usize {\n    triple(n) ^ 9\n}\n#[allow(dead_code)]\nfn unused() {\n    scale(1);\n}"
+	local outside = write("multi/kernels/scale.rs", scale)
+	write("multi/src/imp.rs", '#[path = "../kernels/scale.rs"]\npub mod scale;')
 	local main = write("multi/src/main.rs", uses)
 	local other = write("multi/src/bin/other.rs", uses)
 	assemble(main, 4)
@@ -2108,22 +2101,11 @@ else
 		"uops: no instruction maps to line 11 (test code needs --profile bench and no other profile)"
 	)
 
-	-- Files that cargo takes for unchanged, first seen in a build of another file.
-	assemble(lib, 3)
-	write("multi/kernels/scale.rs", scale:format(1002))
-	vim.uv.fs_utime(outside, 1e9, 1e9)
-	local restored = assemble(outside, 4, nil, true)
+	assemble(outside, 4)
 	landed("a module outside src", outside, 4)
-	check("an older file after a build of another one", restored:find("$1002", 1, true) ~= nil, true)
-	local late = write("multi/src/imp/late.rs", scale:format(2001))
-	write("multi/src/imp.rs", '#[path = "../kernels/scale.rs"]\npub mod scale;\npub mod late;')
-	vim.uv.fs_utime(late, 1e9, 1e9)
-	vim.uv.fs_utime(imp, 1e9, 1e9)
-	assemble(late, 4, nil, true)
-	landed("a module that an older file adds", late, 4)
-	write("multi/src/imp/late.rs", scale:format(2002))
-	local edit = assemble(late, 4, nil, true)
-	check("then that module is edited", edit:find("$2002", 1, true) ~= nil, true)
+	-- Its name goes through `..` in what cargo read.
+	assemble(outside, 8)
+	check("a module outside src is known", warned[2]:match("%((.-) needs"), "unused or inlined code")
 
 	local parse = write("multi/src/bin/tool/parse.rs", "pub fn parse(n: usize) -> usize {\n    n ^ 77\n}")
 	assemble(parse, 2)
@@ -2147,7 +2129,7 @@ else
 	assemble(lib, 6, "-p user --bin user")
 	vim.system = spawn
 	landed("a package that uses the library", lib, 6)
-	check("another package is compiled once", count, vim.fn.executable("rustfilt") == 1 and 3 or 2)
+	check("another package is compiled once", count, vim.fn.executable("rustfilt") == 1 and 2 or 1)
 	assemble(main, 4, "--bin other")
 	check(
 		"a named target is built",
@@ -2556,6 +2538,28 @@ local function type_during(action)
 end
 child("vim.opt.rtp:prepend(...)", vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h:h"))
 child("require('uops.build').dir = ...; require('uops').setup({ uarch = {} })", build.dir)
+if vim.fn.executable("cargo") == 1 then
+	-- A message that is wider than the screen holds the result back until Enter is typed.
+	vim.iter(vim.fn.glob(build.dir .. "/build-*.from", true, true)):each(vim.fs.rm)
+	vim.rpcrequest(typing, "nvim_ui_attach", 80, 24, {})
+	child(
+		[[
+		vim.api.nvim_create_autocmd("BufWinEnter", { pattern = "*.s", callback = function()
+			vim.rpcnotify(1, "nvim_set_var", "result_opened", true)
+		end })
+		vim.cmd("silent edit " .. ... .. " | Uops asm")]],
+		vim.fs.joinpath(tmp, "dynamic/build.rs")
+	)
+	-- Only this request gets an answer while a prompt waits.
+	local mode
+	vim.wait(20000, function()
+		mode = vim.rpcrequest(typing, "nvim_get_mode").mode
+		return mode == "r" or vim.g.result_opened
+	end, 5)
+	check("no message holds the result back", mode, "n")
+	vim.rpcrequest(typing, "nvim_input", "<CR>")
+	vim.rpcrequest(typing, "nvim_ui_detach")
+end
 local during, typed = type_during(emit)
 check("typing goes on", during, "i1" .. c)
 check("typed text", typed, "hello there")
