@@ -3,6 +3,7 @@ local asm = require("uops.asm")
 local build = require("uops.build")
 local cpu = require("uops.cpu")
 local data = require("uops.data")
+local demangle = require("uops.demangle")
 local forms = require("uops.forms")
 local labels = require("uops.labels")
 local source = require("uops.source")
@@ -19,6 +20,7 @@ local config = {
 	inline_column = 48,
 	filetypes = { "asm", "nasm" },
 	tree = true,
+	demangle = true,
 }
 local host, ready
 local brief = {}
@@ -268,7 +270,11 @@ function M.inline(enable)
 end
 
 function M.asm(args)
-	build.run(args or {})
+	build.run(args or {}, config.demangle)
+end
+
+function M.demangle()
+	demangle.buffer()
 end
 
 function M.refresh()
@@ -353,6 +359,7 @@ function M.setup(opts)
 		source = M.source,
 		definition = M.definition,
 		inline = M.inline,
+		demangle = M.demangle,
 		refresh = M.refresh,
 	}
 	for name, run in pairs(commands) do

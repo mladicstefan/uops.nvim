@@ -42,6 +42,11 @@ function M.check()
 			health.warn(("%s not found: `:Uops asm` cannot build %s"):format(tool, builds))
 		end
 	end
+	if vim.fn.executable("rustfilt") == 1 then
+		health.ok("rustfilt found")
+	else
+		health.warn("rustfilt not found: Rust names stay mangled", "cargo install rustfilt")
+	end
 
 	health.start("uops: definitions")
 	if vim.fn.executable("asm-lsp") == 0 then

@@ -134,7 +134,10 @@ local function split(rest)
 end
 
 function M.parse(line)
+	-- Demangled names: first the crate hash in `core[ca6b92032f8209e6]::ptr`, then the bracket in `split::<'('>`.
 	line = line:lower()
+		:gsub("%[%x+%]::", "::")
+		:gsub("'[%(%)%[%]<>{},]'", "'_'")
 		:gsub("^(%s*rep%a*);", "%1 ")
 		:gsub("^%s*[#;].*$", "")
 		:gsub("%s+[#;].*$", "")

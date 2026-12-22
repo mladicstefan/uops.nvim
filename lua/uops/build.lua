@@ -1,3 +1,4 @@
+local demangle = require("uops.demangle")
 local source = require("uops.source")
 
 local M = {}
@@ -161,13 +162,38 @@ local function locate(stdout, root)
 	return nil, newest ~= nil
 end
 
-local function save(from, out)
-	local file = assert(io.open(from, "rb"))
+local function read(path)
+	local file, err = io.open(path, "rb")
+	if not file then
+		return nil, err
+	end
 	local text = file:read("*a")
 	file:close()
-	file = assert(io.open(out, "wb"))
-	assert(file:write(M.strip(text)))
-	assert(file:close())
+	return text
+end
+
+local function save(text, out)
+	-- A new timestamp would make Neovim load the buffer again.
+	if text ~= read(out) then
+		local file = assert(io.open(out, "wb"))
+		assert(file:write(text))
+		assert(file:close())
+	end
+end
+
+local function names(text, cb)
+	if vim.fn.executable("rustfilt") == 0 then
+		vim.notify_once("uops: rustfilt not found, names stay mangled (cargo install rustfilt)", vim.log.levels.WARN)
+		return cb(text)
+	end
+	demangle.lines(vim.split(text, "\n", { plain = true }), function(lines, err)
+		if err then
+			vim.notify("uops: " .. err, vim.log.levels.ERROR)
+		end
+		attempt(function()
+			cb(lines and table.concat(lines, "\n") or text)
+		end)
+	end)
 end
 
 local function show(win, out, path, lnum, root)
@@ -249,7 +275,8 @@ local function build(path, args, raw, done)
 	running = true
 end
 
-function M.run(args)
+--- `rustnames`: whether to demangle the output of a Rust file.
+function M.run(args, rustnames)
 	local win, path = vim.api.nvim_get_current_win(), vim.api.nvim_buf_get_name(0)
 	local lnum, modified = vim.api.nvim_win_get_cursor(win)[1], vim.bo.modified
 	local raw = vim.fn.tempname()
@@ -264,11 +291,18 @@ function M.run(args)
 	attempt(function()
 		vim.fn.mkdir(M.dir, "p")
 		build(path, args, not root and raw or nil, function(file)
-			local out = M.output(path, args)
-			save(file, out)
-			when_normal(function()
-				show(win, out, path, lnum, root)
-			end)
+			local out, text = M.output(path, args), M.strip(assert(read(file)))
+			local function finish(final)
+				save(final, out)
+				when_normal(function()
+					show(win, out, path, lnum, root)
+				end)
+			end
+			if rustnames and vim.filetype.match({ filename = path }) == "rust" then
+				names(text, finish)
+			else
+				finish(text)
+			end
 		end)
 		if modified then
 			vim.notify("uops: building… the file on disk, without your unsaved changes", vim.log.levels.WARN)

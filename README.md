@@ -47,6 +47,7 @@ output with demangled symbol names. AArch64 output works too, without the timing
   debug info, and jumps there.
 - Builds the assembly of the Rust or C file you are editing and opens it at the instruction that
   came from the line under the cursor.
+- Demangles Rust symbol names: `demo::collatz` instead of `_RNvCs81ahtH15XsZ_4demo7collatz`.
 - Jumps from a call or branch to the label it names, including demangled names that a language
   server cannot follow.
 - Opens an assembly file as a list of its functions, one closed fold each, so one function can be
@@ -69,6 +70,8 @@ output with demangled symbol names. AArch64 output works too, without the timing
   with its diagnostics off (see [below](#demangled-output-and-asm-lsp-errors))
 - Optional: assembly compiled with debug info (`-g`) for the source lines
 - Optional: `cargo`, `rustc` and `cc` for [`:Uops asm`](#assembly-from-source)
+- Optional: [rustfilt](https://crates.io/crates/rustfilt) for readable Rust names,
+  `cargo install rustfilt`
 
 `:checkhealth uops` checks each of these.
 
@@ -100,6 +103,7 @@ require("uops").setup({
 	inline_column = 48,
 	filetypes = { "asm", "nasm" },
 	tree = true,
+	demangle = true,
 	uarch = nil,
 })
 ```
@@ -113,6 +117,7 @@ require("uops").setup({
 | `inline_column` | Window column the inline timings are aligned to. Longer lines push them right. |
 | `filetypes` | Filetypes that get the mappings and the tree view. |
 | `tree` | Open assembly buffers folded to one line per function (see [Tree view](#tree-view)). `false` leaves your fold settings alone. |
+| `demangle` | Demangle the output of `:Uops asm` for Rust files. |
 | `uarch` | A uops.info microarchitecture such as `"ZEN4"`, or a list such as `{ "ADL-P", "ADL-E" }`. Overrides detection. |
 
 Microarchitecture names are the ones uops.info uses: `CON WOL NHM WSM SNB IVB HSW BDW SKL SKX KBL
@@ -128,12 +133,13 @@ ZEN4 ZEN5`.
 | `:Uops source` | Jump to the source line the current instruction was compiled from. |
 | `:Uops asm [args]` | Build the current Rust or C file to assembly and open it at the current line. |
 | `:Uops definition` | Jump to the label named on the current line. |
+| `:Uops demangle` | Replace the mangled Rust names in the current buffer with readable ones. One undo restores them. |
 | `:Uops refresh` | Delete the cache so the next lookup fetches fresh data. |
-| `:checkhealth uops` | Check the requirements: Neovim, `curl`, the detected CPU, the cache, the compilers, asm-lsp and its diagnostics setting. |
+| `:checkhealth uops` | Check the requirements: Neovim, `curl`, the detected CPU, the cache, the compilers, rustfilt, asm-lsp and its diagnostics setting. |
 
 `require("uops").hover()`, `require("uops").source()`, `require("uops").definition()`,
-`require("uops").inline()` and `require("uops").asm({ "--bin", "server" })` are the functions behind
-them, for your own mappings.
+`require("uops").inline()`, `require("uops").demangle()` and
+`require("uops").asm({ "--bin", "server" })` are the functions behind them, for your own mappings.
 
 ## Assembly from source
 
@@ -175,8 +181,14 @@ fast. Crates are built with `codegen-units=1` to get one file, so inlining can d
 your normal release build. This build also replaces `target/release/NAME` until the next
 `cargo build --release`.
 
+The output of a Rust file is demangled with `rustfilt`; `demangle = false` in `setup()` leaves the
+names as the compiler wrote them. The hashes in the names are left out unless two functions would end
+up with the same name, as the instances of a generic function do with legacy mangling; the whole file
+then keeps them (`core::ptr::drop_in_place::h0a1b2c3d4e5f6a7b`). Without `rustfilt` the names stay
+mangled. `:Uops demangle` does the same to a file you built some other way.
+
 The output is written to `stdpath("cache")/uops-asm`, one file per source file and arguments, and
-replaced on every run. When nothing changed, cargo skips the build and the file opens at once.
+checked on every run. When nothing changed, cargo skips the build and the file opens at once.
 
 Neovim takes some short `.s` files for VAX assembly (filetype `vmasm`), and the plugin does not
 attach to those. `:Uops asm` corrects that for its own output; for files you open by hand, set
