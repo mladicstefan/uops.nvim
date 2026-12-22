@@ -6,6 +6,7 @@ local M = {}
 -- Outside the timing cache, which `:Uops refresh` deletes.
 M.dir = vim.fs.joinpath(vim.fn.stdpath("cache"), "uops-asm")
 
+-- From the start of a build until its result is open, so that an older result never replaces a newer one.
 local running = false
 
 function M.output(path, args)
@@ -54,6 +55,7 @@ end
 local function attempt(action)
 	local ok, err = pcall(action)
 	if not ok then
+		running = false
 		err = vim.split(tostring(err), "\n")[1]
 		err = err:match("E%d+: .*") or err:gsub("^.-:%d+: ", "")
 		vim.notify("uops: " .. err, vim.log.levels.ERROR)
@@ -200,7 +202,9 @@ local function show(win, out, path, lnum, root)
 	win = vim.api.nvim_win_is_valid(win) and win or vim.api.nvim_get_current_win()
 	vim.api.nvim_win_call(win, function()
 		vim.cmd("normal! m'")
-		vim.cmd("hide edit " .. vim.fn.fnameescape(out))
+		-- `:edit` refuses a buffer with unsaved changes that the window already shows.
+		local buf = vim.fn.bufadd(out)
+		vim.cmd(vim.bo[buf].modified and "hide buffer " .. buf or "hide edit " .. vim.fn.fnameescape(out))
 		if vim.bo.modified then
 			vim.notify("uops: not updated, this buffer has unsaved changes (:e! drops them)", vim.log.levels.WARN)
 		end
@@ -241,6 +245,7 @@ local function build(path, args, raw, done)
 	local function finish(result)
 		if result.code ~= 0 or result.signal ~= 0 then
 			return when_normal(function()
+				running = false
 				fail(result, cmd[1], root)
 			end)
 		end
@@ -258,6 +263,7 @@ local function build(path, args, raw, done)
 			done(file)
 			return raw and vim.uv.fs_unlink(raw)
 		end
+		running = false
 		vim.notify(
 			not several and ("uops: %s wrote no assembly"):format(cmd[1])
 				or "uops: rustc wrote several assembly files (LTO or more than one codegen unit)"
@@ -269,7 +275,6 @@ local function build(path, args, raw, done)
 		cmd,
 		{ cwd = root, text = true, env = { CARGO_TERM_COLOR = "never" } },
 		vim.schedule_wrap(function(result)
-			running = false
 			attempt(function()
 				finish(result)
 			end)
@@ -297,6 +302,7 @@ function M.run(args, rustnames)
 			local out, text = M.output(path, args), M.strip(assert(read(file)))
 			local function finish(final)
 				when_normal(function()
+					running = false
 					save(final, out)
 					show(win, out, path, lnum, root)
 				end)

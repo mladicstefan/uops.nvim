@@ -78,6 +78,7 @@ local lines = {
 	["\tleaq\tdemo::split::<'(', -5>(%rip), %rax"] = "LEA_R_D32 (R64)",
 	["\tleaq\tdemo::split::<'>', 1>(%rip), %rax"] = "LEA_R_D32 (R64)",
 	["std[228bdc9d2b636708]::rt::lang_start::<()>:"] = false,
+	["\tlea\trax, [rip + demo::split::<'%', 'F'>]"] = "LEA_R_D32 (R64)",
 	["std::rt::lang_start::<()>:"] = false,
 	["<str as core::fmt::Display>::fmt:"] = false,
 	["\tmov\trax, qword ptr [rdi + 8]"] = "MOV (R64, M64)",
@@ -226,6 +227,57 @@ vim.api.nvim_buf_set_lines(code, 0, -1, false, {
 for row, want in pairs({ [4] = 7, [6] = 1, [8] = 3, [9] = 1, [10] = false, [11] = false, [13] = 12, [1] = false }) do
 	check("label row " .. row, labels.target(code, row, 1) or false, want)
 end
+
+-- Demangled `rustc` output, shortened: `dep::apply::<dep::mix>` is in another crate, and `usize`, `closure` and `core`
+-- are `#[no_mangle]` functions.
+local inner = vim.api.nvim_create_buf(false, true)
+vim.api.nvim_buf_set_lines(inner, 0, -1, false, {
+	"dep::mix:",
+	"\tcallq\t*dep::apply::<dep::mix>@GOTPCREL(%rip)",
+	"\tcallq\tdep::mix",
+	"mods::main::{closure#0}:",
+	"\tcallq\tmods::engine::apply::<mods::main::{closure#0}>",
+	"mods::engine::apply::<mods::twice>:",
+	"mods::twice:",
+	"\tcallq\tmods::engine::apply::<mods::twice>",
+	"usize:",
+	"\tmovq\t<usize as core::fmt::Display>::fmt@GOTPCREL(%rip), %rcx",
+	"\tcallq\tcore::fmt::num::imp::<impl core::fmt::Display for usize>::fmt::h4fc94a72f199f709@PLT",
+	"closure:",
+	"\tcallq\tmods::other::{closure#1}",
+	"\tcallq\tmods::main::{closure#0}",
+	"core:",
+	"\tcallq\tcore[ca6b92032f8209e6]::fmt::write",
+	"core::ops::function::FnOnce::call_once:",
+	"\tcallq\tcore::ops::function::FnOnce::call_once{{vtable.shim}}",
+	"\tcallq\tcore::ops::function::FnOnce::call_once<usize>",
+	"<fn(u8) -> u8 as mods::Go>::go:",
+	"\tleaq\tmods::split::<'<'>(%rip), %rax",
+	"\tcallq\t<fn(u8) -> u8 as mods::Go>::go",
+	"\tmovq\t$mods::split::<'<'>, usize(%rip)",
+	"\tcallq\tmods::run::<fn(u8) -> u8, usize>",
+})
+for row, want in pairs({
+	[2] = false,
+	[3] = 1,
+	[5] = false,
+	[6] = false,
+	[8] = 6,
+	[10] = false,
+	[11] = false,
+	[13] = false,
+	[14] = 4,
+	[16] = false,
+	[18] = false,
+	[19] = false,
+	[21] = false,
+	[22] = 20,
+	[23] = 9,
+	[24] = false,
+}) do
+	check("label inside a name, row " .. row, labels.target(inner, row, 1) or false, want)
+end
+check("label inside a name, under the cursor", labels.target(inner, 8, 38), 6)
 
 do
 	local fixtures = {
@@ -897,6 +949,20 @@ else
 			{ "_ZN4demo4show17h06733a99d05e6dd9E:", "\tcallq\t_ZN4demo4show17hc68ffc0ad7d124dbE@PLT" },
 			{ "demo::show::h06733a99d05e6dd9:", "\tcallq\tdemo::show::hc68ffc0ad7d124db@PLT" },
 		},
+		["string constants"] = {
+			{
+				'\t.ascii\t"_ZN4demo4main17h926b88e422323937E"',
+				'\t.asciz\t"_ZN4demo4main17h926b88e422323937E"',
+				'\t.string\t"_ZN4demo4main17h926b88e422323937E"',
+				"\t.quad\t_ZN4demo4main17h926b88e422323937E",
+			},
+			{
+				'\t.ascii\t"_ZN4demo4main17h926b88e422323937E"',
+				'\t.asciz\t"_ZN4demo4main17h926b88e422323937E"',
+				'\t.string\t"_ZN4demo4main17h926b88e422323937E"',
+				"\t.quad\tdemo::main",
+			},
+		},
 		-- `fn a() { { fn g() {} } { fn g() {} } }`
 		["names that hashes do not tell apart"] = {
 			{
@@ -904,12 +970,16 @@ else
 				"_RNvNvCsjQmlx147OeI_3blk1as_1g:",
 				"_RNvCsjQmlx147OeI_3blk1a:",
 				"\tcallq\t_RNvNvCsjQmlx147OeI_3blk1as_1g",
+				"\tmovq\t$_RNvNvCsjQmlx147OeI_3blk1as_1g, _RNvCsjQmlx147OeI_3blk1b(%rip)",
+				'\t.section\t.text._RNvNvCsjQmlx147OeI_3blk1as_1g,"ax",@progbits',
 			},
 			{
 				"_RNvNvCsjQmlx147OeI_3blk1a1g:",
 				"_RNvNvCsjQmlx147OeI_3blk1as_1g:",
 				"blk::a:",
 				"\tcallq\t_RNvNvCsjQmlx147OeI_3blk1as_1g",
+				"\tmovq\t$_RNvNvCsjQmlx147OeI_3blk1as_1g, blk::b(%rip)",
+				'\t.section\t.text._RNvNvCsjQmlx147OeI_3blk1as_1g,"ax",@progbits',
 			},
 		},
 		-- Cut by the wrong length, the first name in the last line would be the label above.
@@ -928,7 +998,7 @@ else
 	}) do
 		check("demangle " .. name, table.concat(demangled(case[1]), "\n"), table.concat(case[2], "\n"))
 	end
-	check("rustfilt error", demangled({ "\255" }):find("^rustfilt failed: [^\n]+$") ~= nil, true)
+	check("rustfilt error", demangled({ "\255" }), "rustfilt failed (exit code 1)")
 
 	local function finish()
 		local tick, count = vim.b.changedtick, #warned
@@ -942,7 +1012,7 @@ else
 	local mangled = table.concat(twice, "\n")
 	local file = vim.fn.tempname() .. ".s"
 	vim.fn.writefile(twice, file)
-	vim.cmd.edit(file)
+	vim.cmd("noswapfile edit " .. file)
 	vim.api.nvim_win_set_cursor(0, { 8, 3 })
 	vim.cmd("2mark a | 2,4fold")
 	vim.cmd("Uops demangle")
@@ -972,6 +1042,25 @@ else
 		check("fold line " .. step[1], vim.fn.foldtextresult(2), name .. "  1 insn")
 	end
 	check("one undo is all there was", vim.bo.modified, false)
+
+	local count = #warned
+	vim.cmd("Uops demangle\nUops demangle")
+	finish()
+	vim.wait(200)
+	check("demangled twice at once", text(), table.concat(demangled(twice), "\n"))
+	check("demangled twice at once says nothing", #warned, count)
+	vim.cmd("silent undo")
+
+	for _, gone in ipairs({ "bunload!", "bwipeout!" }) do
+		vim.cmd("noswapfile new " .. vim.fn.tempname() .. ".s")
+		vim.api.nvim_buf_set_lines(0, 0, -1, false, twice)
+		local closing = vim.api.nvim_get_current_buf()
+		warned = {}
+		vim.cmd("Uops demangle\n" .. gone)
+		finish()
+		check("demangle, then " .. gone, warned[1], "uops: not demangled, the buffer changed in the meantime")
+		check(gone .. " stays in effect", vim.api.nvim_buf_is_loaded(closing), false)
+	end
 
 	vim.cmd("Uops demangle")
 	vim.api.nvim_buf_set_lines(0, 0, 1, false, { "# edited" })
@@ -1368,13 +1457,100 @@ local fresh = vim.fn.executable("rustfilt") == 1 or vim.fn.executable("rustc") =
 check("missing rustfilt is reported once", #notices, fresh and 1 or 0)
 check("a C file is not demangled", assemble(c, 4):find("_ZN4demo", 1, true) ~= nil, true)
 
+if vim.fn.executable("rustfilt") == 1 then
+	local spawn, limit, calls = vim.system, demangle.timeout, 0
+	local rustfilt
+	vim.system = function(cmd, ...)
+		if cmd[1] == "rustfilt" then
+			calls = calls + 1
+			cmd = vim.list_extend({ rustfilt and "/bin/sh" or "/missing", "-c", rustfilt or "", "rustfilt" }, cmd, 2)
+		end
+		return spawn(cmd, ...)
+	end
+	local listing = vim.api.nvim_create_buf(true, true)
+	vim.api.nvim_buf_set_lines(listing, 0, -1, false, twice)
+	for _, case in ipairs({
+		{ "kill -9 $$", "uops: rustfilt failed (signal 9)" },
+		{ "exit 3", "uops: rustfilt failed (exit code 3)" },
+		{ "exit 0", "uops: rustfilt gave no usable output" },
+		{ 'echo x > "$2"', "uops: rustfilt gave no usable output" },
+		{ "sleep 3; exit 0", "uops: rustfilt did not finish in 0.2 s" },
+		{ nil, "uops: rustfilt cannot be started" },
+	}) do
+		rustfilt = case[1]
+		demangle.timeout = 200
+		local label = "rustfilt with " .. tostring(rustfilt)
+		check(label .. " leaves the names", assemble(loose, 4):find("_ZN4demo4main17h", 1, true) ~= nil, true)
+		check(label .. " is reported", table.concat(warned, "\n"), building .. "\n" .. case[2])
+		vim.cmd("hide buffer " .. listing)
+		warned = {}
+		vim.cmd("Uops demangle")
+		vim.wait(2000, function()
+			return #warned > 0
+		end, 5)
+		check(label .. " in a buffer", table.concat(warned, "\n"), case[2])
+		check(
+			label .. " changes no buffer",
+			table.concat(vim.api.nvim_buf_get_lines(listing, 0, -1, false), "\n"),
+			table.concat(twice, "\n")
+		)
+	end
+	demangle.timeout = limit
+
+	-- The first result must be open before another build can start, or it would replace the second.
+	rustfilt, calls = 'sleep 0.3; exec rustfilt "$@"', 0
+	vim.cmd("hide edit " .. loose)
+	warned = {}
+	vim.cmd("Uops asm")
+	vim.wait(5000, function()
+		return calls == 1
+	end, 1)
+	vim.cmd("Uops asm")
+	check("a build while names are demangled", warned[#warned], "uops: a build is already running")
+	vim.wait(5000, function()
+		return vim.api.nvim_buf_get_name(0) ~= loose
+	end, 5)
+	check("then the first one opens", vim.fn.search("^demo::main:$", "nw") > 0, true)
+	rustfilt = 'exec rustfilt "$@"'
+	assemble(loose, 4)
+	check("then another one can start", table.concat(warned, "\n"), building)
+	vim.system = spawn
+end
+
 cwd = "/missing"
 for _ = 1, 2 do
 	assemble(c, 4)
 	check("compiler cannot start", #warned == 1 and warned[1]:find("^uops: ENOENT[^\n]*$") ~= nil, true)
 end
 
-script, cwd = emit, nil
+script, cwd = 'mkdir "$2"', nil
+for _ = 1, 2 do
+	assemble(c, 4)
+	check("unreadable output does not block the next build", warned[1], building)
+	check("unreadable output opens nothing", vim.api.nvim_buf_get_name(0), c)
+end
+
+script = emit
+assemble(c, 4)
+vim.fn.append(0, "# mine")
+local edited = vim.api.nvim_get_current_buf()
+vim.cmd("hide edit " .. c)
+vim.api.nvim_win_set_cursor(0, { 4, 0 })
+warned = {}
+vim.cmd("Uops asm")
+vim.cmd("hide buffer " .. edited)
+vim.api.nvim_win_set_cursor(0, { 1, 0 })
+vim.wait(5000, function()
+	return #warned > 1
+end, 5)
+check(
+	"edited output already in the window",
+	table.concat(warned, "\n"),
+	building .. "\nuops: not updated, this buffer has unsaved changes (:e! drops them)"
+)
+check("edited output already in the window: cursor", vim.fn.line("."), 4)
+vim.cmd("edit!")
+
 vim.cmd("hide edit " .. c)
 warned = {}
 vim.cmd("Uops asm")

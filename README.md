@@ -184,8 +184,10 @@ your normal release build. This build also replaces `target/release/NAME` until 
 The output of a Rust file is demangled with `rustfilt`; `demangle = false` in `setup()` leaves the
 names as the compiler wrote them. The hashes in the names are left out unless two functions would end
 up with the same name, as the instances of a generic function do with legacy mangling; the whole file
-then keeps them (`core::ptr::drop_in_place::h0a1b2c3d4e5f6a7b`). Without `rustfilt` the names stay
-mangled. `:Uops demangle` does the same to a file you built some other way.
+then keeps them (`core::ptr::drop_in_place::h0a1b2c3d4e5f6a7b`). A few names that not even hashes tell
+apart, such as two functions called `g` in two blocks of one function, stay mangled. Without
+`rustfilt`, or when it fails, all names do. `:Uops demangle` does the same to a file you built some
+other way.
 
 The output is written to `stdpath("cache")/uops-asm`, one file per source file and arguments, and
 checked on every run. When nothing changed, cargo skips the build and the file opens at once.

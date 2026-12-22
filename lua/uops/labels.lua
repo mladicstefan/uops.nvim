@@ -28,6 +28,12 @@ local function labels(buf)
 	return entry.rows
 end
 
+-- Whether `from` is inside the type arguments or the `{closure#0}` of a demangled name, which only mention other names.
+local function nested(line, from)
+	local before = line:sub(1, from - 1):gsub("%->", ""):gsub("'[<>{}]'", "")
+	return select(2, before:gsub("[<{]", "")) > select(2, before:gsub("[>}]", ""))
+end
+
 function M.target(buf, row, col)
 	local line = vim.api.nvim_buf_get_lines(buf, row - 1, row, false)[1]
 	local best, span, under = nil, 0, false
@@ -37,8 +43,11 @@ function M.target(buf, row, col)
 			-- An AArch64 relocation such as `:lo12:` is not part of the name, unlike the `main::` of a path.
 			local before = line:sub(1, from - 1):gsub("([^%w_.$:]):[%w_]+:$", "%1")
 			local bounded = not (before:sub(-1) .. line:sub(to + 1, to + 1)):find("[%w_.$:]")
+				-- `f{{closure}}`, `f<T>` and `core[ca6b92032f8209e6]::ptr` are other names than `f` and `core`.
+				and not line:find("^[<{]", to + 1)
+				and not line:find("^%[%x+%]::", to + 1)
 			local hit = col >= from and col <= to
-			if bounded and ((hit and not under) or (hit == under and to - from >= span)) then
+			if bounded and ((hit and not under) or (hit == under and to - from >= span)) and not nested(line, from) then
 				best, span, under = at, to - from + 1, hit
 			end
 			from, to = line:find(name, to + 1, true)
