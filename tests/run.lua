@@ -389,6 +389,22 @@ do
 		check("functions " .. name, table.concat(functions, "\n"), table.concat(named, "\n"))
 	end
 
+	local long = ("core::ptr::drop_in_place::<%s>"):format(("é"):rep(200))
+	show({ long .. ":", "\tret" })
+	tree.apply(win)
+	vim.wo[win][0].number = true
+	for _, width in ipairs({ 70, 41 }) do
+		vim.cmd("botright vsplit | vertical resize " .. width)
+		local cut = vim.fn.foldtextresult(1)
+		check(
+			"long name at " .. width,
+			vim.fn.strdisplaywidth(cut),
+			width - vim.fn.getwininfo(vim.fn.win_getid())[1].textoff
+		)
+		check("long name keeps its ends", cut:find("^core::ptr.*….*é>  1 insn$") ~= nil, true)
+		vim.cmd.close()
+	end
+
 	local listing = show(fixtures.llvm.text)
 	check("function at a row", tree.at(listing, 12).name, "_ZN4main1f17h0a1b2c3d4e5f6a7bE")
 	check("no function at a data row", tree.at(listing, 19), nil)
@@ -939,6 +955,22 @@ else
 	check("call to the first instance", labels.target(0, 9, 1), 2)
 	vim.cmd("silent normal! u")
 	check("one undo restores the text", text(), mangled)
+
+	-- Every function gets another name, and the tree remembers the open ones by name.
+	vim.cmd("normal! zE")
+	tree.apply(0, true)
+	vim.cmd("5foldopen")
+	tree.apply(0)
+	for _, step in ipairs({ { "demangled", "Uops demangle" }, { "mangled again", "silent undo" } }) do
+		vim.cmd(step[2])
+		if step[1] == "demangled" then
+			finish()
+		end
+		tree.apply(0)
+		check("folds " .. step[1], table.concat(vim.tbl_map(vim.fn.foldclosed, { 2, 5, 7 }), " "), "2 -1 7")
+		local name = labels.name(vim.fn.getline(2))
+		check("fold line " .. step[1], vim.fn.foldtextresult(2), name .. "  1 insn")
+	end
 	check("one undo is all there was", vim.bo.modified, false)
 
 	vim.cmd("Uops demangle")
@@ -1233,6 +1265,22 @@ else
 	landed("unchanged output", crate, 4)
 	check("unchanged output is not written", vim.inspect(vim.uv.fs_stat(out).mtime), stamp)
 	check("unchanged output is not read", reads, 0)
+
+	local edited = "uops: not updated, this buffer has unsaved changes (:e! drops them)"
+	vim.fn.append(0, "# mine")
+	check("unsaved changes in the output", assemble(crate, 4), "# mine\n" .. first:gsub("\n$", ""))
+	check("unsaved changes are reported", warned[#warned], edited)
+	landed("unsaved changes", crate, 4)
+	local original = vim.fn.readfile(crate)
+	write("crate/src/main.rs", (program:gsub("n %* 3", "n * 5")))
+	check("unsaved changes and another build", assemble(crate, 4), "# mine\n" .. first:gsub("\n$", ""))
+	check("another build is reported", warned[#warned], edited)
+	vim.cmd("silent undo")
+	check("undone changes", vim.bo.modified, false)
+	local changed = assemble(crate, 4)
+	check("then the build is shown", changed ~= first and not changed:find("# mine", 1, true), true)
+	vim.fn.writefile(original, crate)
+	check("the first build again", assemble(crate, 4) == first, true)
 	vim.api.nvim_del_autocmd(reading)
 
 	local spawned, spawn = 0, vim.system

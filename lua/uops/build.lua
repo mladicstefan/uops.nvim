@@ -173,8 +173,8 @@ local function read(path)
 end
 
 local function save(text, out)
-	-- A new timestamp would make Neovim load the buffer again.
-	if text ~= read(out) then
+	-- A new timestamp makes Neovim load the buffer again, or ask when it has unsaved changes. Those are kept.
+	if not vim.bo[vim.fn.bufadd(out)].modified and text ~= read(out) then
 		local file = assert(io.open(out, "wb"))
 		assert(file:write(text))
 		assert(file:close())
@@ -201,6 +201,9 @@ local function show(win, out, path, lnum, root)
 	vim.api.nvim_win_call(win, function()
 		vim.cmd("normal! m'")
 		vim.cmd("hide edit " .. vim.fn.fnameescape(out))
+		if vim.bo.modified then
+			vim.notify("uops: not updated, this buffer has unsaved changes (:e! drops them)", vim.log.levels.WARN)
+		end
 		-- Neovim takes a short file with `.ident` near the top for VAX assembly.
 		if vim.bo.filetype == "vmasm" then
 			vim.bo.filetype = "asm"
@@ -293,8 +296,8 @@ function M.run(args, rustnames)
 		build(path, args, not root and raw or nil, function(file)
 			local out, text = M.output(path, args), M.strip(assert(read(file)))
 			local function finish(final)
-				save(final, out)
 				when_normal(function()
+					save(final, out)
 					show(win, out, path, lnum, root)
 				end)
 			end

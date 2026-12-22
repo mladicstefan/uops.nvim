@@ -189,6 +189,8 @@ mangled. `:Uops demangle` does the same to a file you built some other way.
 
 The output is written to `stdpath("cache")/uops-asm`, one file per source file and arguments, and
 checked on every run. When nothing changed, cargo skips the build and the file opens at once.
+If you edited the opened assembly without saving, or ran `:Uops demangle` on it, your version stays
+and a message says so. `:e!` and another `:Uops asm` bring the build back.
 
 Neovim takes some short `.s` files for VAX assembly (filetype `vmasm`), and the plugin does not
 attach to those. `:Uops asm` corrects that for its own output; for files you open by hand, set
@@ -206,6 +208,8 @@ data and debug  2,341 lines
 
 This changes how every assembly buffer looks when it opens. Set `tree = false` to turn it off;
 your own fold settings then apply.
+
+A name too long for the window is shortened in the middle, so the count stays visible.
 
 These are ordinary Neovim folds. A function's fold holds everything from its label to the next
 function, and opening it shows all of it. Whatever is not code, such as constants, exception tables
