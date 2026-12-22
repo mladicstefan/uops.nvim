@@ -149,9 +149,11 @@ local function split(rest)
 	return parts
 end
 
-local function blank(text)
+function M.blank(text)
 	return ("_"):rep(#text)
 end
+
+local blank = M.blank
 
 --- An operand as long as the given one, with `_` for the parts of a name that look like the syntax around it: quotes,
 --- operators, parameter lists, and the words behind them that tell `f() const` from `f()`. `<...>` and `{...}` stay.

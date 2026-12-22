@@ -1,6 +1,10 @@
+local arm = require("uops.arm")
 local asm = require("uops.asm")
 
 local M = {}
+
+-- Directives with a text of their own, not with names.
+M.literal = { ascii = true, asciz = true, string = true, file = true, ident = true }
 
 local cache = {}
 
@@ -65,9 +69,10 @@ function M.scan(lines)
 		end
 	end
 	-- `.set _ZN3FooC1Ev,_ZN3FooC2Ev`: a second name for one address, which can itself have another.
-	local more = #aliases > 0
-	while more do
-		more = false
+	-- shortcut: a name set twice keeps its first address, until compilers write such code; and a chain in reverse order
+	-- is followed for eight names, real ones have two or three.
+	for _ = 1, 8 do
+		local more = false
 		for _, text in ipairs(aliases) do
 			-- A demangled name can hold commas; only the right one has a label after it.
 			for comma in text:gmatch("(),") do
@@ -76,6 +81,9 @@ function M.scan(lines)
 					rows[name], more = row, true
 				end
 			end
+		end
+		if not more then
+			break
 		end
 	end
 	return rows, repeated
@@ -186,6 +194,9 @@ local depths = { ["<"] = 1, ["{"] = 1, [">"] = -1, ["}"] = -1 }
 -- `{closure#0}` of a longer name is only mentioned there.
 local function mentions(buf, text)
 	local rows, found, starts, ends, depth = labels(buf), {}, {}, {}, 0
+	if M.literal[text:match("^%s*%.(%l+)")] then
+		return found
+	end
 	local plain = asm.plain(text)
 	local function finish(at)
 		-- `f{{closure}}` and `f<T>` are other names than `f`.
@@ -213,7 +224,7 @@ local function mentions(buf, text)
 		end
 	end
 	for _, start in ipairs(starts) do
-		-- shortcut: 32 places where a name could end; raise it for a C++ function with more arguments than that.
+		-- shortcut: 32 places where a name could end; raise it for a return type with more words than that.
 		for i = start[2], math.min(start[2] + 31, #ends) do
 			local name = text:sub(start[1], ends[i])
 			if rows[name] then
@@ -224,16 +235,95 @@ local function mentions(buf, text)
 	return found
 end
 
--- The row of a numeric label of inline assembly: `1b` is the last `1:` before the line and `1f` the next one after it.
-local function numeric(buf, row, line)
-	local number, way = line:match("^%s*%a+%s+(%d+)([bf])%s*$")
-	local step = way == "b" and -1 or 1
-	local stop = way == "b" and 1 or vim.api.nvim_buf_line_count(buf)
-	for at = row + step, number and stop or row, step do
-		if vim.startswith(vim.api.nvim_buf_get_lines(buf, at - 1, at, false)[1], number .. ":") then
-			return at
+-- A line without comments and strings.
+local function code(line, isarm)
+	return (
+		line:gsub("\\.", "__")
+			:gsub('"[^"]*"', asm.blank)
+			:gsub("/%*.-%*/", asm.blank)
+			:gsub(isarm and "^%s*#.*" or "#.*", "")
+			:gsub("//.*", "")
+	)
+end
+
+-- The statements of such a line, each `{ at, labels, text, from }`: where it starts, the labels in front of it, the rest
+-- and where that starts.
+local function statements(line)
+	local list = {}
+	for at, text in line:gmatch("()([^;]+)") do
+		local found, from = {}, 1
+		local name, to = text:match("^%s*([%w_.$]+)%s*:%f[^:]()")
+		while name do
+			found[name], from = true, to
+			name, to = text:match("^%s*([%w_.$]+)%s*:%f[^:]()", from)
+		end
+		list[#list + 1] = { at = at, labels = found, text = text:sub(from), from = at + from - 1 }
+	end
+	return list
+end
+
+-- The `1b` or `1f` under the cursor, or the first one of the line. The bytes and addresses of a disassembly are none.
+local function numeral(line, isarm, col)
+	local first
+	for _, part in ipairs(statements(code(line, isarm))) do
+		if part.text:find("^%s*[%a.][%w.]*%s") and not part.text:find("^%s*%x%x ") then
+			for from, number, way, to in part.text:gmatch("%f[%w_.]()(%d+)([bf])()%f[^%w_.]") do
+				if not part.text:find("^%s*<", to) then
+					local ref = { number = number, way = way, at = part.at, from = part.from + from - 1 }
+					ref.hit = col >= ref.from and col < part.from + to - 1
+					if ref.hit then
+						return ref
+					end
+					first = first or ref
+				end
+			end
 		end
 	end
+	return first
+end
+
+-- What makes the assembler repeat, skip or add lines, so that the text does not show which label is the nearest.
+local blocks =
+	{ macro = 1, rept = 1, rep = 1, irp = 1, irpc = 1, endm = -1, endr = -1, endif = -1, include = math.huge }
+
+-- The row that `1b` or `1f` means: the last `1:` before it or the next one after it, or nil when that is not certain.
+local function nearest(buf, row, ref, isarm)
+	local label, depth, found = ref.number .. "%s*:", 0, nil
+	for at, line in ipairs(vim.api.nvim_buf_get_lines(buf, 0, -1, false)) do
+		local word = line:match("^%s*%.(%l+)")
+		-- shortcut: labels in macros of the C preprocessor are not known, so a file with `#include` or `#define` before the
+		-- reference gets no jump, until hand-written files need one.
+		if line:find("^#%s*define%s") or line:find("^#%s*include%s") then
+			depth = math.huge
+		elseif
+			at == row
+			or blocks[word]
+			or word and word:find("^if")
+			or line:find(";", 1, true)
+			or line:find("/*", 1, true)
+			or line:find(label)
+		then
+			line = code(line, isarm)
+			for _, part in ipairs(statements(line)) do
+				local after = at > row or at == row and part.at > ref.at
+				if after and ref.way == "b" then
+					return found
+				elseif depth > 0 and (part.labels[ref.number] or at == row and part.at == ref.at) then
+					return
+				elseif part.labels[ref.number] and (after or ref.way == "b") then
+					found = at
+				end
+				if found and ref.way == "f" then
+					return found
+				end
+				word = part.text:match("^%s*%.(%l+)") or ""
+				depth = depth + (blocks[word] or word:find("^if") or 0)
+			end
+			-- A comment that goes on.
+			depth = line:find("/*", 1, true) and math.huge or depth
+		end
+	end
+	return found
 end
 
 function M.target(buf, row, col)
@@ -242,15 +332,25 @@ function M.target(buf, row, col)
 	if functions then
 		return address(buf, functions, row, line)
 	end
+	-- A function can be called `add` or `b`, so the mnemonic is no name.
+	local operands = line:match("^%s*[%w_.$]+:%s+[%w.]+()") or line:match("^%s+[%w.]+()") or 1
 	-- The label under the cursor, otherwise the first one. Names that start there and are longer come later.
 	local best, under = nil, false
 	for _, label in ipairs(mentions(buf, line)) do
 		local hit = col >= label.from and col <= label.to
-		if label.row ~= row and (not best or (hit and not under) or (hit == under and label.from == best.from)) then
+		local better = not best or (hit and not under) or (hit == under and label.from == best.from)
+		if label.row ~= row and label.from >= operands and better then
 			best, under = label, hit
 		end
 	end
-	return best and best.row or numeric(buf, row, line)
+	if not under and line:find("%d[bf]") then
+		local isarm = arm.detect(buf)
+		local ref = numeral(line, isarm, col)
+		if ref and (ref.hit or not best or ref.from < best.from) then
+			return nearest(buf, row, ref, isarm)
+		end
+	end
+	return best and best.row
 end
 
 --- The rows that define `name`, or nil. Demangled names can be the same for several functions.

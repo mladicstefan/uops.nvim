@@ -49,19 +49,20 @@ local function files(buf)
 end
 
 -- A relative path means the directory that the compiler ran in, if the assembly names it and the file is there, otherwise
--- the directory of the assembly file. With nothing in either place it can stay relative, which leaves it to the current
--- directory.
+-- the directory of the assembly file. It stays relative when nothing is there, which leaves it to the current directory.
 local function absolute(buf, path, dir)
 	if not path or path:sub(1, 1) == "/" then
 		return path
 	end
 	local anchor = vim.b[buf].uops_source or vim.api.nvim_buf_get_name(buf)
-	local near = anchor ~= "" and normalize(vim.fs.joinpath(vim.fs.dirname(anchor), path))
-	local built = dir and normalize(vim.fs.joinpath(dir, path))
-	if near and vim.uv.fs_stat(near) and not (built and vim.uv.fs_stat(built)) then
-		return near
+	for _, base in ipairs({ dir or "", anchor ~= "" and vim.fs.dirname(anchor) or "" }) do
+		local full = normalize(vim.fs.joinpath(base, path))
+		-- With `-ffile-prefix-map` the directory can be relative itself.
+		if base:sub(1, 1) == "/" and vim.uv.fs_stat(full) then
+			return full
+		end
 	end
-	return built or path
+	return path
 end
 
 function M.locate(buf, row)
@@ -83,9 +84,12 @@ end
 
 function M.find(buf, path, lnum)
 	path = normalize(path)
-	local ids, paths, dir = {}, files(buf)
+	local ids, real, paths, dir = {}, vim.uv.fs_realpath(path), files(buf)
 	for id, name in pairs(paths) do
-		ids[id] = absolute(buf, name, dir) == path or (name:sub(1, 1) ~= "/" and vim.endswith(path, "/" .. name))
+		-- A build system can know the file by another path than the one it was opened with.
+		ids[id] = name == path
+			or (name:sub(1, 1) ~= "/" and vim.endswith(path, "/" .. name))
+			or (real and vim.uv.fs_realpath(absolute(buf, name, dir)) == real)
 	end
 	local nearest, found, pending
 	for row, line in ipairs(vim.api.nvim_buf_get_lines(buf, 0, -1, false)) do

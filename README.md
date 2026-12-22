@@ -307,12 +307,12 @@ function, stay mangled. Without `rustfilt`, or when it fails, all Rust names sta
 `:Uops demangle` does the same to a file you built some other way, and to its C++ names.
 
 C++ names go through `c++filt`. `llvm-cxxfilt` gets the ones that `c++filt` does not know, such as
-functions with a concept from Clang, and all of them when `c++filt` is missing. These names stay
-mangled:
+functions with a concept from Clang, and all of them when `c++filt` is missing or fails. These names
+stay mangled:
 
-- Names that would become the same text for two addresses, such as the destructors `_ZN3FooD0Ev`
-  and `_ZN3FooD2Ev` of one class, or two static variables called `n` in one function. A constructor
-  with two names for one address, as compilers usually write it, does become `Foo::Foo()`.
+- Different names that would become the same text, such as the destructors `_ZN3FooD0Ev` and
+  `_ZN3FooD2Ev` of one class, or two static variables called `n` in one function. A constructor with
+  two names for one address in the file, as compilers usually write it, does become `Foo::Foo()`.
 - Section names such as `.text._ZN3Foo3barEi`. The name after them, of the group that the linker
   merges, becomes readable, so `:Uops definition` still finds it.
 - The contents of strings, and file names.
@@ -594,8 +594,8 @@ while n != 1 {
 Instructions the compiler generated without a source line, line 0 in the debug info, show none.
 
 Compilers can write a relative path such as `main.c`. With DWARF 5, the default of GCC and Clang,
-the assembly also names the directory the compiler ran in, and the plugin looks there first.
-Without it, as with `gcc -gdwarf-4`, the path is relative to the assembly file.
+the assembly also names the directory the compiler ran in, and the plugin looks there first. Then
+it looks beside the assembly file, and last in Neovim's current directory.
 
 ## Demangled output and asm-lsp errors
 
@@ -659,6 +659,9 @@ about.
 - The plugin does not support x87, gather or APX instructions.
 - uops.info measured 64-bit code. In the output of `-m32`, `push`, `pop` and jumps and calls
   through a 32-bit register have no timings.
+- `:Uops definition` does not follow `1b` or `1f` when the text does not show which label is meant:
+  inside or past a `.macro`, `.rept` or `.if` with a label of that number, and after an `#include`,
+  a `#define` or a comment of several lines.
 - When inline assembly puts `lock` on a line of its own, the instruction on the next line shows the
   timings without it.
 - The numbers are per instruction and say nothing about how a whole loop behaves. Use

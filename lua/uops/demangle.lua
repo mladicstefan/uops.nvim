@@ -6,9 +6,6 @@ local M = {}
 -- In milliseconds, for each run of a demangler.
 M.timeout = 10000
 
--- The bytes of a string constant and of a path are not names.
-local literal = { ascii = true, asciz = true, string = true, file = true, ident = true }
-
 -- Without a `$` in front, which marks an address in AT&T syntax.
 -- shortcut: names with letters outside ASCII are matched but stay mangled, until c++filt reads them from its input
 local WORD = "[%w_.\128-\255][%w_.$\128-\255]*"
@@ -31,7 +28,7 @@ local function language(word)
 end
 
 local function named(line)
-	return (line:find("_Z", 1, true) or line:find("_R", 1, true)) and not literal[line:match("^%s*%.(%l+)")]
+	return (line:find("_Z", 1, true) or line:find("_R", 1, true)) and not labels.literal[line:match("^%s*%.(%l+)")]
 end
 
 -- The words of each language in the lines, each once, and where the name starts in each word.
@@ -67,7 +64,11 @@ local function clashes(rows, map, starts)
 	end
 	for word, new in pairs(map) do
 		new = new:sub(starts[word])
-		found[new] = owner[new] and not old[word:sub(starts[word])] or found[new]
+		if not old[word:sub(starts[word])] then
+			-- Two instances of one Rust function elsewhere do get one name, as in rustfilt.
+			found[new] = owner[new] and true or found[new]
+			owner[new] = owner[new] or language(word) == "cpp" and word or nil
+		end
 	end
 	return found
 end
@@ -121,7 +122,7 @@ local function usable(name)
 	return depth == 0
 end
 
--- Adds the new text of each word to `map`. Each tool gets the names that the ones before it did not know.
+-- Adds the new text of each word to `map`. Each tool gets the names that the ones before it did not know or failed on.
 local function names(map, words, starts, tools, hashes, cb)
 	if #words == 0 or #tools == 0 then
 		return cb()
@@ -131,12 +132,12 @@ local function names(map, words, starts, tools, hashes, cb)
 		mangled[i] = word:sub(starts[word])
 	end
 	filter(tools[1], mangled, hashes, function(new, err)
-		if err then
+		if err and #tools == 1 then
 			return cb(err)
 		end
 		local left = {}
 		for i, word in ipairs(words) do
-			if new[i] ~= mangled[i] and usable(new[i]) then
+			if new and new[i] ~= mangled[i] and usable(new[i]) then
 				map[word] = word:sub(1, starts[word] - 1) .. new[i]
 			else
 				left[#left + 1] = word
