@@ -54,6 +54,8 @@ output with demangled symbol names. AArch64 output works too, without the timing
   server cannot follow.
 - Opens an assembly file as a list of its functions, one closed fold each, so one function can be
   found in tens of thousands of lines of compiler output.
+- Sends a function or a selection to an AI command of your choice, together with the timings,
+  definitions and source lines it needs, so that the model does not have to guess them.
 - Keeps the normal hover: the `textDocument/hover` answer of any attached language server, for
   example [asm-lsp](https://github.com/bergercookie/asm-lsp), is shown below the timings. The
   instruction's definition is requested at the mnemonic, so it appears wherever the cursor is on
@@ -75,6 +77,7 @@ output with demangled symbol names. AArch64 output works too, without the timing
 - Optional: [rustfilt](https://crates.io/crates/rustfilt) for readable Rust names,
   `cargo install rustfilt`
 - Optional: `llvm-objdump`, part of LLVM, for [`:Uops asm` on a compiled file](#compiled-files)
+- Optional: `claude` or another AI command for [`:Uops ai`](#send-to-ai)
 
 `:checkhealth uops` checks each of these.
 
@@ -107,6 +110,12 @@ require("uops").setup({
 	filetypes = { "asm", "nasm" },
 	tree = true,
 	demangle = true,
+	ai_prompt = "Explain the following assembly snippet to the user.",
+	ai_command = {
+		"claude", "-p", "--safe-mode", "--setting-sources", "user", "--strict-mcp-config",
+		"--no-session-persistence", "--tools", "",
+	},
+	ai_keymap = false,
 	uarch = nil,
 })
 ```
@@ -121,6 +130,9 @@ require("uops").setup({
 | `filetypes` | Filetypes that get the mappings and the tree view. |
 | `tree` | Open assembly buffers folded to one line per function (see [Tree view](#tree-view)). `false` leaves your fold settings alone. |
 | `demangle` | Demangle the output of `:Uops asm` for Rust files and compiled files. |
+| `ai_prompt` | The instruction at the top of what `:Uops ai` sends. Words typed after `:Uops ai` replace it for that call. |
+| `ai_command` | The command `:Uops ai` sends the prompt to, as a list (see [Send to AI](#send-to-ai)). `false` copies the prompt to the clipboard. |
+| `ai_keymap` | Key that sends the function under the cursor in normal mode and the selection in visual mode. Off by default. |
 | `uarch` | A uops.info microarchitecture such as `"ZEN4"`, or a list such as `{ "ADL-P", "ADL-E" }`. Overrides detection. |
 
 Microarchitecture names are the ones uops.info uses: `CON WOL NHM WSM SNB IVB HSW BDW SKL SKX KBL
@@ -136,14 +148,16 @@ ZEN4 ZEN5`.
 | `:Uops source` | Jump to the source line the current instruction was compiled from. |
 | `:Uops asm [args]` | Build the current Rust or C file to assembly and open it at the current line. |
 | `:Uops asm BINARY [function ...]` | Disassemble a [compiled file](#compiled-files), or only the named functions of it. |
+| `:Uops ai [instruction]` | Send the function under the cursor, or the selected lines, to an AI command and show the reply. |
 | `:Uops definition` | Jump to the label named on the current line. |
 | `:Uops demangle` | Replace the mangled Rust names in the current buffer with readable ones. One undo restores them. |
 | `:Uops refresh` | Delete the cache so the next lookup fetches fresh data. |
-| `:checkhealth uops` | Check the requirements: Neovim, `curl`, the detected CPU, the cache, the compilers, rustfilt, llvm-objdump, asm-lsp and its diagnostics setting. |
+| `:checkhealth uops` | Check the requirements: Neovim, `curl`, the detected CPU, the cache, the compilers, rustfilt, llvm-objdump, the AI command, asm-lsp and its diagnostics setting. |
 
 `require("uops").hover()`, `require("uops").source()`, `require("uops").definition()`,
-`require("uops").inline()`, `require("uops").demangle()` and
-`require("uops").asm({ "--bin", "server" })` are the functions behind them, for your own mappings.
+`require("uops").inline()`, `require("uops").demangle()`, `require("uops").asm({ "--bin", "server" })`
+and `require("uops").ai({ "Find", "the", "slow", "part" })` are the functions behind them, for your own
+mappings.
 
 ## Assembly from source
 
@@ -286,6 +300,127 @@ Limits:
   Others, such as `LBB0_4:` on macOS or `loop:` in hand-written code, each start their own fold.
 - The instruction count misses inline assembly written in column one, `{vex}`-prefixed lines and an
   instruction on the same line as its label.
+
+## Send to AI
+
+`:Uops ai` sends the function under the cursor to an AI and shows the reply in a window beside the
+assembly. Select lines first to send only those. Words after `ai` replace the default instruction:
+
+```
+:Uops ai
+:'<,'>Uops ai Why is this loop slow?
+```
+
+The window opens at once and fills as the command prints. The next `:Uops ai` reuses it, and closing
+it stops the command. After 120 seconds the command is stopped. A range inside a closed fold covers
+the whole fold, as it does for every Neovim command.
+
+A model that sees only assembly guesses what it does not know. So the prompt carries what the plugin
+knows, tells the model to use nothing else for these facts and to say when something is missing:
+
+| Part | Why it is there |
+|------|-----------------|
+| CPU and microarchitecture | Timings are only true for one CPU. |
+| Syntax and operand order | AT&T and Intel put the destination at opposite ends. The registers show which it is, in the lines or at the start of the file. |
+| The lines, numbered, with the source line in front of the instructions it became | The reply can name lines, and the model does not have to work out what the code was. |
+| Each instruction form once, with its uops.info name and timings | The numbers are measured. A form without a measurement is listed as such. |
+| The language server's definition of each mnemonic | What `K` shows. Those that take longer than 3 seconds are listed as missing. |
+| Labels, called functions and other symbols, with their line, or "not defined in this file" | The model knows what it cannot see. A name that several functions share, as in demangled code, is listed as ambiguous with all its lines. |
+
+This makes wrong answers less likely, not impossible.
+
+For AArch64, and for any other CPU that is not x86, the prompt says that there are no measurements and
+leaves the timings out.
+
+In a [disassembly](#compiled-files) the lines keep their addresses, and calls and branches are looked up
+by address, so functions with the same name are told apart. The prompt says that there is no source line
+information, and which addresses of an object file are placeholders for the linker.
+
+A prompt over
+150,000 bytes gets shorter definitions; if it is still over the limit, nothing is sent. The largest
+function of a small Rust program, 1,018 instructions, comes to about 140,000 bytes.
+
+### What leaves your machine
+
+`:Uops ai` sends the prompt to the configured command; with the default, `claude`, it goes to
+Anthropic. The prompt holds what the table above lists, including the selected assembly, the source
+lines it maps to, the paths of the source files and the name of your CPU.
+
+Source text is read only from files in the project: the nearest directory with a `Cargo.toml` or
+`.git` above the assembly file, or above the source file when `:Uops asm` built it. For other files,
+such as the standard library, only the path and line number are sent, and so for hidden files and
+directories such as `.env`. A relative path in the assembly means the directory of the assembly file.
+A home directory with a `.git` does not count as a project.
+
+Claude Code adds its own part to the request. With the default command, version 2.1.354 on Linux
+added:
+
+- its own system prompt, version number and the name of the model
+- the e-mail address and ID of your Claude account, an ID for this device and one for the session
+- the platform, the operating system version, your shell and today's date
+- the path of the directory the command runs in, which contains your login name, and whether that
+  is in a Git repository
+
+It added no files, no Git status or user name, no `CLAUDE.md` and no tools. The plugin sees to that by
+running the command in an empty directory, `stdpath("cache")/uops-ai`, and with these environment
+variables:
+
+| Variable | Without it |
+|----------|------------|
+| `CLAUDE_CODE_DISABLE_ATTACHMENTS=1` | Claude Code replaces `@path` in a prompt with the contents of that file or directory. Assembly is full of `@`, and a comment can name any file you can read. |
+| `CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1` | It sends the Git user name, branch, status and recent commits if your home directory is a repository. |
+
+Another version may differ.
+
+### Commands
+
+The command runs directly, without a shell, in the empty directory `stdpath("cache")/uops-ai`. It
+ends with the reply window or with Neovim, unless Neovim itself is killed with `SIGKILL`. The prompt goes to its
+standard input:
+
+```lua
+ai_command = { "some-tool", "--flag" }
+```
+
+If a word contains `{prompt}`, the prompt is put there instead. Linux limits the length of one
+argument, so the limit is then 100,000 bytes:
+
+```lua
+ai_command = { "some-tool", "--ask", "{prompt}" }
+```
+
+`ai_command = false` copies the prompt to the clipboard, to paste it anywhere.
+
+Assembly from someone else can contain text that is meant for the model, in a comment or a string.
+Use a command that can only answer, without file or shell tools. These two do that:
+
+```lua
+-- Claude Code, the default
+ai_command = {
+	"claude", "-p", "--safe-mode", "--setting-sources", "user", "--strict-mcp-config",
+	"--no-session-persistence", "--tools", "",
+}
+-- pi
+ai_command = {
+	"pi", "-p", "--no-tools", "--no-mcp", "--no-extensions", "--no-skills", "--no-context-files",
+	"--no-approve", "--no-session",
+}
+```
+
+For `claude`, `--tools ""` removes the built-in tools and `--strict-mcp-config` the MCP servers.
+`--safe-mode` and `--setting-sources user` keep a cloned project's own Claude settings from running
+hooks or sending the request elsewhere.
+
+Any tool may treat something in the prompt as its own syntax, as Claude Code does with `@path`, so
+check that before you use another one. `pi` 1.5.0 sent `@path` in the prompt as plain text, on
+standard input and with `{prompt}`. Only an argument that starts with `@` is a file to it, so with
+`{prompt}` do not begin your instruction with one. It also sends the path of the directory it runs in.
+
+Both commands print the reply in one piece when it is
+complete, so the window says that it is waiting until then.
+
+Ollama reads standard input as well: `ai_command = { "ollama", "run", "MODEL" }`. This one has not
+been tried.
 
 ## Labels
 

@@ -29,16 +29,19 @@ local function labels(buf)
 	local tick = vim.api.nvim_buf_get_changedtick(buf)
 	local entry = cache[buf]
 	if not entry or entry.tick ~= tick then
-		entry = { tick = tick, rows = {} }
+		entry = { tick = tick, rows = {}, repeated = {} }
 		for row, line in ipairs(vim.api.nvim_buf_get_lines(buf, 0, -1, false)) do
 			local name = M.name(line)
 			if name and not entry.rows[name] then
 				entry.rows[name] = row
+			elseif name then
+				entry.repeated[name] = entry.repeated[name] or { entry.rows[name] }
+				table.insert(entry.repeated[name], row)
 			end
 		end
 		cache[buf] = entry
 	end
-	return entry.rows
+	return entry.rows, entry.repeated
 end
 
 -- Whether one address, in hexadecimal without leading zeros, is lower than another. A number cannot hold 64 bits.
@@ -120,37 +123,97 @@ local function address(buf, functions, row, line)
 	return #others == 1 and others[1] or nil
 end
 
--- Whether `from` is inside the type arguments or the `{closure#0}` of a demangled name, which only mention other names.
-local function nested(line, from)
-	local before = line:sub(1, from - 1):gsub("%->", ""):gsub("'[<>{}]'", "")
-	return select(2, before:gsub("[<{]", "")) > select(2, before:gsub("[>}]", ""))
+-- The functions of a disassembly, nil in other assembly.
+local function disassembly(buf, line)
+	-- Only a line that starts with a number is worth finding out.
+	local functions = (line:find("^%s*%x+:") or line:find("^%x+ <")) and require("uops.tree").functions(buf) or {}
+	return functions[1] and functions[1].address and functions or nil
+end
+
+local function blank(text)
+	return ("_"):rep(#text)
+end
+
+local depths = { ["<"] = 1, ["{"] = 1, [">"] = -1, ["}"] = -1 }
+
+-- The labels that `text` names, each `{ name, row, from, to }`. One that starts inside the type arguments or the
+-- `{closure#0}` of a longer name is only mentioned there.
+local function mentions(buf, text)
+	local rows, found, starts, ends, depth = labels(buf), {}, {}, {}, 0
+	-- Brackets that open and close nothing: `operator<`, the arrow of `fn() -> T` and the character in `split::<'<'>`.
+	local plain = text:gsub("operator[<>=-]+", blank):gsub("%->", blank):gsub("'[<>{}]'", blank)
+	local function finish(at)
+		-- `f{{closure}}`, `f<T>` and `core[ca6b92032f8209e6]::ptr` are other names than `f` and `core`.
+		if depth == 0 and not plain:find("^[%w_.$:<{]", at + 1) and not plain:find("^%[%x+%]::", at + 1) then
+			ends[#ends + 1] = at
+		end
+	end
+	for at, word, to, char in plain:gmatch("()([%w_.$:]*)()([^%s,]?)[%s,]*") do
+		if depth == 0 and (word ~= "" or char ~= "") then
+			-- An AArch64 relocation such as `:lo12:` is not part of the name, unlike the `main::` of a path.
+			starts[#starts + 1] = { at + #(word:match("^:[%w_]+:") or ""), #ends + 1 }
+		end
+		if word ~= "" then
+			finish(to - 1)
+		end
+		if char ~= "" then
+			depth = math.max(depth + (depths[char] or 0), 0)
+			finish(to)
+		end
+	end
+	for _, start in ipairs(starts) do
+		-- shortcut: 32 places where a name could end; raise it for a C++ function with more arguments than that.
+		for i = start[2], math.min(start[2] + 31, #ends) do
+			local name = text:sub(start[1], ends[i])
+			if rows[name] then
+				found[#found + 1] = { name = name, row = rows[name], from = start[1], to = ends[i] }
+			end
+		end
+	end
+	return found
 end
 
 function M.target(buf, row, col)
 	local line = vim.api.nvim_buf_get_lines(buf, row - 1, row, false)[1]
-	-- Only a line that starts with a number is worth finding out whether this is a disassembly.
-	local functions = (line:find("^%s*%x+:") or line:find("^%x+ <")) and require("uops.tree").functions(buf) or {}
-	if functions[1] and functions[1].address then
+	local functions = disassembly(buf, line)
+	if functions then
 		return address(buf, functions, row, line)
 	end
 	local best, span, under = nil, 0, false
-	for name, at in pairs(labels(buf)) do
-		local from, to = line:find(name, 1, true)
-		while from and at ~= row do
-			-- An AArch64 relocation such as `:lo12:` is not part of the name, unlike the `main::` of a path.
-			local before = line:sub(1, from - 1):gsub("([^%w_.$:]):[%w_]+:$", "%1")
-			local bounded = not (before:sub(-1) .. line:sub(to + 1, to + 1)):find("[%w_.$:]")
-				-- `f{{closure}}`, `f<T>` and `core[ca6b92032f8209e6]::ptr` are other names than `f` and `core`.
-				and not line:find("^[<{]", to + 1)
-				and not line:find("^%[%x+%]::", to + 1)
-			local hit = col >= from and col <= to
-			if bounded and ((hit and not under) or (hit == under and to - from >= span)) and not nested(line, from) then
-				best, span, under = at, to - from + 1, hit
-			end
-			from, to = line:find(name, to + 1, true)
+	for _, label in ipairs(mentions(buf, line)) do
+		local hit, length = col >= label.from and col <= label.to, label.to - label.from + 1
+		if label.row ~= row and ((hit and not under) or (hit == under and length > span)) then
+			best, span, under = label.row, length, hit
 		end
 	end
 	return best
+end
+
+--- The rows that define `name`, or nil. Demangled names can be the same for several functions.
+function M.rows(buf, name)
+	local rows, repeated = labels(buf)
+	return name and (repeated[name] or rows[name] and { rows[name] })
+end
+
+--- What the operands `text` of a row refer to: the name, the rows that define it, if any, and whether it is an address
+--- that only the linker knows.
+function M.reference(buf, row, text)
+	local line = vim.api.nvim_buf_get_lines(buf, row - 1, row, false)[1]
+	local functions = disassembly(buf, line)
+	if functions then
+		local target, unlinked = address(buf, functions, row, line)
+		local name = line:match("%f[%w]0?x?%x+ <(.+)>%s*$")
+		-- Data has the name of the nearest symbol, `writev+0x58f28`, and `adrp` the one of a page. Neither is that function.
+		if name and not target and not unlinked and (name:find("%+0x%x+$") or line:find("\tadrp%s")) then
+			name = nil
+		end
+		return name, target and { target }, unlinked
+	end
+	local name
+	for _, label in ipairs(mentions(buf, text)) do
+		name = #label.name > #(name or "") and label.name or name
+	end
+	return name, M.rows(buf, name)
 end
 
 function M.jump(buf, row, col)
