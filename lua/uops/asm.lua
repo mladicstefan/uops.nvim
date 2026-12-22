@@ -199,6 +199,7 @@ function M.syntax(lines)
 	for _, line in ipairs(lines) do
 		-- A data table can hold many KB on each line.
 		line = line:sub(1, 200):lower():gsub("%s*//.*$", ""):gsub("%s+[#;].*$", ""):gsub("^%s*[%w_.$@?]+:", "")
+		line = line:gsub("^%s*%x%x [%x ]*\t", "")
 		local mnemonic, rest = line:match("^%s*(%a%w*)%s+(.*)$")
 		if mnemonic and not M.directives[mnemonic] then
 			local att_line, intel_line = false, false

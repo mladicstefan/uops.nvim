@@ -312,6 +312,9 @@ for row, want in pairs({
 }) do
 	check("label inside a name, row " .. row, labels.target(inner, row, 1) or false, want)
 end
+vim.api.nvim_buf_set_lines(inner, 0, 0, false, { "self: jmp self" })
+check("label on its own line", labels.target(inner, 1, 1), nil)
+vim.api.nvim_buf_set_lines(inner, 0, 1, false, {})
 check("label inside a name, under the cursor", labels.target(inner, 8, 38), 6)
 
 do
@@ -2395,7 +2398,8 @@ data.get = stub
 uops.setup({})
 
 -- A language server that describes every mnemonic but one, `addl` and `addq` alike.
-local defined = write("lsp.s", "f:\n\taddl\t%eax, %ecx\n\taddq\t%rax, %rcx\n\tnop\n\taddq\t%rax, %rcx\n\tretq")
+local defined =
+	write("lsp.s", "f:\n\taddl\t%eax, %ecx\n\taddq\t%rax, %rcx\n\tnopw\t(%rax)\n\tnop\n\taddq\t%rax, %rcx\n\tretq")
 open_asm(defined)
 local asked = {}
 vim.lsp.start({
@@ -2609,6 +2613,151 @@ check(
 	"- `.LBB0_18`: line 5, inside the snippet\n- `.LBB0_19`: line 6, inside the snippet\n"
 		.. "- `table`: not defined in this file\n- `stdout`: not defined in this file"
 )
+
+check("jump to an operator<", labels.target(buffer("\tcallq\toperator<(A const&)\noperator<(A const&):"), 1, 1), 2)
+check(
+	"ai demangled references",
+	references({
+		"\tcallq\tcore[ca6b92032f8209e6]::fmt::write",
+		"\tleaq\tmods::split::<'<'>(%rip), %rax",
+		"\tcallq\t<fn(u8) -> u8 as mods::Go<u8, u16>>::go",
+		"\tcallq\tcore::ops::call_once{{vtable.shim}}",
+		"\tcallq\t*dep::apply::<main>@GOTPCREL(%rip)",
+		"\tcallq\toperator<(a::P const&, a::P const&)@PLT",
+		"operator<(a::P const&, a::P const&):",
+		"core:",
+		"mods::split::<'<'>:",
+		"<fn(u8) -> u8 as mods::Go<u8, u16>>::go:",
+		"core::ops::call_once:",
+		"main:",
+		"mods::split::<'<'>:",
+	}),
+	table.concat({
+		"- `core[ca6b92032f8209e6]::fmt::write`: not defined in this file",
+		"- `mods::split::<'<'>`: ambiguous, defined on lines 9, 13: the name does not show which one is meant",
+		"- `<fn(u8) -> u8 as mods::Go<u8, u16>>::go`: line 10, inside the snippet",
+		"- `core::ops::call_once{{vtable.shim}}`: not defined in this file",
+		"- `dep::apply::<main>`: not defined in this file",
+		"- `operator<(a::P const&, a::P const&)`: line 7, inside the snippet",
+	}, "\n")
+)
+has("demangled names as they are", reply(), "3: \tcallq\t<fn(u8) -> u8 as mods::Go<u8, u16>>::go\n")
+
+-- The prompt and the jump say the same about every instruction, in compiler output, demangled names and disassemblies.
+ai.send = function(_, _, _, _, facts)
+	sent = facts.references
+end
+for _, fixture in ipairs({ vim.fn.bufnr(att_file), inner, linked, sections, unlinked, other }) do
+	vim.cmd("silent only | hide buffer " .. fixture)
+	vim.bo.filetype = "asm"
+	for row, line in ipairs(vim.api.nvim_buf_get_lines(fixture, 0, -1, false)) do
+		if asm.parse(line) and not labels.name(line) then
+			sent = nil
+			vim.cmd(row .. "Uops ai")
+			vim.wait(1000, function()
+				return sent ~= nil
+			end, 1)
+			local reference, target, unlinked_target = (sent or { {} })[1] or {}, labels.target(fixture, row, 1)
+			check(
+				("ai agrees with the jump on %q"):format(line),
+				vim.inspect({ (reference.rows or {})[1], reference.unlinked }),
+				vim.inspect({ target, unlinked_target })
+			)
+		end
+	end
+end
+ai.send, sent = send, 0
+
+local listing = write(
+	"listing.s",
+	[[
+
+s:	file format elf64-x86-64
+
+Disassembly of section .text:
+
+0000000000015000 <core::fmt::write>:
+   15000:      	pushq	%r15
+   15002:      	retq
+
+0000000000015010 <demo::main>:
+   15010:      	pushq	%r15
+   15012:      	lock decq	(%rax)
+   15016:      	callq	0x15000 <core::fmt::write>
+   1501b:      	leaq	0x2e4c(%rip), %rdi      # 0x17178 <writev+0x58f28>
+   15022:      	movq	0x2e4c(%rip), %rdi      # 0x18000 <environ>
+   15028:      	callq	0x1502d <demo::main+0x1d>
+   1502d:      	je	0x15012 <demo::main+0x2>
+   1502f:      	callq	0x15040 <demo::main>
+   15034:      	jmp	0x15010 <demo::main>
+
+0000000000015040 <demo::main>:
+   15040:      	retq]]
+)
+open_asm(listing)
+vim.cmd("normal! zM")
+vim.api.nvim_win_set_cursor(0, { 13, 0 })
+text = ask("Uops ai")
+has("disassembly, function in a closed fold", text, "Lines 10 to 20, each after its line number. This is a disassembly")
+vim.cmd("normal! zR")
+vim.api.nvim_win_set_cursor(0, { 13, 0 })
+check("ai disassembly, inside an open fold", ask("Uops ai"), text)
+has("address column", text, "12:    15012:      \tlock decq\t(%rax)\n")
+has("disassembly syntax", text, "AT&T syntax: source first")
+has("form in a disassembly", text, "`pushq` → `PUSH (R64)` BASE\n")
+check("ai lock once", select(2, text:gsub("`decq` →", "")) .. text:match("`decq` → `([%w_]+)"), "1DEC_LOCK")
+check(
+	"ai references by address",
+	text:match("snippet names%.\n\n(.-)\n*$"),
+	table.concat({
+		"- `core::fmt::write`: line 6, outside the snippet",
+		"- `environ`: not defined in this file",
+		"- `demo::main+0x1d`: no static target: the address is this instruction or the next, as in an object file before linking",
+		"- `demo::main+0x2`: line 12, inside the snippet",
+		"- `demo::main`: line 21, outside the snippet",
+		"- `demo::main`: line 10, inside the snippet",
+	}, "\n")
+)
+open_asm(write(
+	"riscv.s",
+	[[
+r:	file format elf64-littleriscv
+
+Disassembly of section .text:
+
+ffffffff80000000 <f>:
+ffffffff80000000:      	addi	sp, sp, -0x10
+ffffffff80000004:      	beqz	a0, 0xffffffff80000000 <f>]]
+))
+text = ask("%Uops ai")
+has("RISC-V", text, "uops.info has no measurements for elf64-littleriscv, so there are no timings.")
+has("RISC-V syntax", text, "Not x86, so neither AT&T nor Intel syntax.")
+has("RISC-V without timings", text, "## Instructions used", false)
+has("RISC-V reference", text, "- `f`: line 5, inside the snippet")
+data.get = function(_, _, cb)
+	cb(nil, "no network")
+end
+uops.setup({})
+check("ai needs no tables for RISC-V", ask("%Uops ai"), text)
+data.get = stub
+uops.setup({})
+open_asm(write(
+	"page.s",
+	[[
+a.o:	file format elf64-littleaarch64
+
+0000000000000000 <.text>:
+       0:      	adrp	x8, 0x11000 <puts@plt>
+       4:      	bl	0x4 <.text+0x4>]]
+))
+check(
+	"ai no page of memory, a placeholder without a function name",
+	ask("%Uops ai"):match("snippet names%.\n\n(.-)\n*$"),
+	"- `.text+0x4`: no static target: the address is this instruction or the next, as in an object file before linking"
+)
+open_asm(write("kernel.s", "k:\tfile format elf64-x86-64\n\nffffffff81001300 <f>:\nffffffff81001300:      \tretq"))
+has("no instruction in a header", ask("%Uops ai"), "`ffffffff81001300`", false)
+check("syntax of a row with bytes", asm.syntax({ "    11b8:\t89 c8                \tmov    %ecx,%eax" }), "att")
 
 for _, case in ipairs({
 	{ "intel", "\tmov eax, 1", "\tjmp $" },

@@ -40,8 +40,8 @@ back, lower is faster. uops: micro-ops, fused/unfused where both are known. port
 when the snippet is in AT&T syntax.]]
 
 local function reference(facts)
-	if facts.arm then
-		return "The code is AArch64. uops.info has no ARM measurements, so there are no timings."
+	if facts.untimed then
+		return (facts.arm and "The code is AArch64. " or "") .. facts.untimed .. ", so there are no timings."
 	elseif not facts.archs then
 		return ("The CPU (%s) is not one uops.info has measured, so there are no timings."):format(
 			facts.cpu or "unknown"
@@ -121,7 +121,10 @@ local function references(list, first, last)
 	return table.concat(
 		vim.tbl_map(function(entry)
 			local rows, where = entry.rows or {}, "not defined in this file"
-			if #rows > 1 then
+			if entry.unlinked then
+				where =
+					"no static target: the address is this instruction or the next, as in an object file before linking"
+			elseif #rows > 1 then
 				where = "ambiguous, defined on lines %s: the name does not show which one is meant"
 				where = where:format(table.concat(rows, ", "))
 			elseif rows[1] then
@@ -141,16 +144,20 @@ local function build(lines, first, facts, short)
 		"## Rules\n\n" .. rules,
 		"## Reference system\n\n" .. reference(facts),
 		"## Syntax\n\n"
-			.. (order[facts.arm and "arm" or facts.syntax] or "The syntax, AT&T or Intel, could not be determined."),
-		("## Snippet\n\nLines %d to %d, each after its line number. Comments without a number name the source line.\n\n"):format(
+			.. (
+				order[facts.arm and "arm" or facts.syntax]
+				or facts.untimed and "Not x86, so neither AT&T nor Intel syntax."
+				or "The syntax, AT&T or Intel, could not be determined."
+			),
+		("## Snippet\n\nLines %d to %d, each after its line number. %s\n\n"):format(
 			first,
-			last
-		)
-			.. "`````asm\n"
-			.. M.snippet(lines, first, facts.origins, facts.arm and "//" or "#")
-			.. "\n`````",
+			last,
+			facts.disassembly
+					and "This is a disassembly: the address comes next, and there is no source line information."
+				or "Comments without a number name the source line."
+		) .. "`````asm\n" .. M.snippet(lines, first, facts.origins, facts.arm and "//" or "#") .. "\n`````",
 	}
-	if not facts.arm then
+	if not facts.untimed then
 		sections[#sections + 1] = "## Instructions used\n\n" .. instructions(facts.forms)
 	end
 	sections[#sections + 1] = "## Definitions\n\nFrom the language server.\n\n" .. definitions(facts.definitions, short)
@@ -162,9 +169,10 @@ local function build(lines, first, facts, short)
 end
 
 --- The prompt for `lines`, which start at row `first`; nil and its size when it exceeds `limit` bytes. The facts:
---- `instruction`, `arm`, `cpu`, `archs`, `remote`, `syntax` ("att", "intel" or nil), `origins` (see `source.origins`),
+--- `instruction`, `arm`, `untimed` (see `arm.untimed`), `disassembly`, `cpu`, `archs`, `remote`, `syntax` ("att",
+--- "intel" or nil), `origins` (see `source.origins`),
 --- `forms` ({ mnemonic, form, ext, note, rows }), `definitions` ({ mnemonic, text }, nil without a language server) and
---- `references` ({ name, rows }, no rows when the file does not define it).
+--- `references` ({ name, rows, unlinked }, no rows when the file does not define it).
 function M.prompt(lines, first, facts, limit)
 	local text = build(lines, first, facts)
 	if #text > limit then

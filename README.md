@@ -329,7 +329,14 @@ knows, tells the model to use nothing else for these facts and to say when somet
 
 This makes wrong answers less likely, not impossible.
 
-For AArch64 the prompt says that there are no measurements and leaves the timings out. A prompt over
+For AArch64, and for any other CPU that is not x86, the prompt says that there are no measurements and
+leaves the timings out.
+
+In a [disassembly](#compiled-files) the lines keep their addresses, and calls and branches are looked up
+by address, so functions with the same name are told apart. The prompt says that there is no source line
+information, and which addresses of an object file are placeholders for the linker.
+
+A prompt over
 150,000 bytes gets shorter definitions; if it is still over the limit, nothing is sent. The largest
 function of a small Rust program, 1,018 instructions, comes to about 140,000 bytes.
 

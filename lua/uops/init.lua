@@ -311,7 +311,7 @@ end
 
 -- Fills in the text of each entry, from the line it first occurs on. What has not arrived after 3 seconds stays empty.
 local function define(buf, list, cb)
-	local left, done, isarm = #list, false, arm.detect(buf)
+	local left, done, untimed = #list, false, arm.untimed(buf)
 	local function finish()
 		if not done then
 			done = true
@@ -328,21 +328,21 @@ local function define(buf, list, cb)
 		}, function(results)
 			local text = table.concat(hover_texts(results), "\n")
 			-- asm-lsp describes the instruction set in its config, by default x86, whatever the file holds.
-			local foreign = isarm and text:find("[x86", 1, true)
+			local foreign = untimed and text:find("[x86", 1, true)
 			if text ~= "" and not foreign then
 				list[i].text = text
 			end
 			left = left - 1
 			if left == 0 or foreign then
 				finish()
-			elseif isarm and not done then
+			elseif untimed and not done then
 				ask(i + 1)
 			end
 		end)
 	end
-	-- asm-lsp takes a tenth of a second for each mnemonic it does not know, one after the other, also when cancelled. On
-	-- AArch64 that can be most of them, so ask one at a time and stop at the first sign that it only knows x86.
-	for i = 1, isarm and 1 or #list do
+	-- asm-lsp takes a tenth of a second for each mnemonic it does not know, one after the other, also when cancelled.
+	-- Outside x86 that can be most of them, so ask one at a time and stop at the first sign that it only knows x86.
+	for i = 1, untimed and 1 or #list do
 		ask(i)
 	end
 	vim.defer_fn(finish, 3000)
@@ -364,9 +364,13 @@ local function symbol(insn, text, isarm)
 end
 
 local function instruction(line)
+	-- `ffffffff81001300 <main>:` in a disassembly.
+	if select(2, labels.name(line)) then
+		return
+	end
 	-- Tested before parsing: a data line can hold thousands of operands.
 	local word = line:gsub("^%s*[%w_.$@?]+:", ""):match("^%s*(%a+)")
-	return word and not asm.directives[word:lower()] and asm.parse(line) or nil
+	return not (word and asm.directives[word:lower()]) and asm.parse(line) or nil
 end
 
 local function syntax(buf, lines)
@@ -386,17 +390,20 @@ end
 
 -- What the lines say about the syntax, the labels and the language server's part of the prompt.
 local function inspect(buf, lines, first)
-	local facts = { insns = {}, references = {}, arm = arm.detect(buf) }
+	local facts = { insns = {}, references = {}, arm = arm.detect(buf), untimed = arm.untimed(buf) }
+	facts.disassembly = (tree.functions(buf)[1] or {}).address ~= nil
 	local served = #vim.lsp.get_clients({ bufnr = buf, method = "textDocument/hover" }) > 0
 	facts.definitions = served and {} or nil
-	facts.syntax = not facts.arm and syntax(buf, lines) or nil
+	facts.syntax = not facts.untimed and syntax(buf, lines) or nil
 	local seen, named = {}, {}
 	for i, line in ipairs(lines) do
 		local insn = instruction(line)
 		if insn then
 			facts.insns[#facts.insns + 1] = insn
 			local column = column_of(line, insn.mnemonic)
-			if served and column and not seen[insn.mnemonic] then
+			-- `nopw` is padding. asm-lsp does not know it and searches the file, which takes seconds in a disassembly.
+			local asked = seen[insn.mnemonic] or insn.mnemonic:find("^nop[wlq]$")
+			if served and column and not asked then
 				seen[insn.mnemonic] = true
 				table.insert(facts.definitions, { mnemonic = insn.mnemonic, row = first + i - 1, column = column })
 			end
@@ -404,13 +411,18 @@ local function inspect(buf, lines, first)
 			local comment = facts.arm and "%s+;.*$" or "%s+[#;].*$"
 			local text = column and line:sub(column + #insn.mnemonic):gsub(comment, ""):gsub("%s*//.*$", "") or ""
 			text = vim.trim(text)
-			local name = symbol(insn, text, facts.arm)
-			name = vim.trim(name or labels.named(buf, text) or "")
-			local rows = labels.rows(buf, name)
+			local name, rows, unlinked = labels.reference(buf, first + i - 1, text)
+			if not name and not facts.disassembly then
+				name = symbol(insn, text, facts.arm)
+				rows = labels.rows(buf, name)
+			end
 			-- `.loop`, `1f` or an address can be defined in a way the label scan does not see.
-			if name ~= "" and not named[name] and (rows or not name:find("^[%d.$]")) then
-				named[name] = true
-				table.insert(facts.references, { name = name, rows = rows })
+			local listed = name and name ~= "" and (rows or unlinked or not name:find("^[%d.$]"))
+			-- In a disassembly several functions can have one name, and each address is certain.
+			local key = listed and ("%s %s %s"):format(name, facts.disassembly and rows and rows[1], unlinked)
+			if listed and not named[key] then
+				named[key] = true
+				table.insert(facts.references, { name = name, rows = rows, unlinked = unlinked })
 			end
 		end
 	end
@@ -515,8 +527,8 @@ function M.ai(words, cmd)
 		define(buf, facts.definitions or {}, function()
 			attempt(finish)
 		end)
-		if facts.arm or not facts.archs then
-			facts.forms = not facts.arm and forms_of(facts.insns) or nil
+		if facts.untimed or not facts.archs then
+			facts.forms = not facts.untimed and forms_of(facts.insns) or nil
 			return finish()
 		end
 		sources(function(_, failure)
