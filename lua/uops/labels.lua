@@ -11,8 +11,8 @@ local function labels(buf)
 			local first = line:byte(1)
 			-- A label starts in column one; skipping indented lines keeps the scan fast on very large files.
 			if first and first ~= 9 and first ~= 32 then
-				local name = line:gsub("%s+[#;].*$", ""):gsub("%s*//.*$", ""):match("^(%S.-):%s*$")
-					or line:match("^([%w_.$@]+):")
+				local text = line:find("//", 1, true) and line:gsub("%s*//.*$", "") or line
+				local name = text:gsub("%s+[#;].*$", ""):match("^(%S.-):%s*$") or line:match("^([%w_.$@]+):")
 				if name and not entry.rows[name] then
 					entry.rows[name] = row
 				end
