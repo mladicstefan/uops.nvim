@@ -1,4 +1,6 @@
 vim.opt.rtp:prepend(vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h:h"))
+-- The tests edit temporary files; without this each one leaves a swap file in the real state directory.
+vim.o.swapfile = false
 
 local arm = require("uops.arm")
 local asm = require("uops.asm")
@@ -2128,7 +2130,6 @@ end
 
 local ai = require("uops.ai")
 ai.dir = vim.fs.joinpath(tmp, "ai")
-vim.o.swapfile = false
 -- The clipboard of whoever runs the tests is out of reach from here on.
 local clipboard, provider, features = nil, 1, vim.fn.has
 vim.g.loaded_clipboard_provider = 1
