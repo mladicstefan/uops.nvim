@@ -47,6 +47,8 @@ output with demangled symbol names. AArch64 output works too, without the timing
   debug info, and jumps there.
 - Builds the assembly of the Rust or C file you are editing and opens it at the instruction that
   came from the line under the cursor.
+- Disassembles a compiled program, library or object file and opens it the same way: one fold per
+  function, with timings, hover and jumps.
 - Demangles Rust symbol names: `demo::collatz` instead of `_RNvCs81ahtH15XsZ_4demo7collatz`.
 - Jumps from a call or branch to the label it names, including demangled names that a language
   server cannot follow.
@@ -72,6 +74,7 @@ output with demangled symbol names. AArch64 output works too, without the timing
 - Optional: `cargo`, `rustc` and `cc` for [`:Uops asm`](#assembly-from-source)
 - Optional: [rustfilt](https://crates.io/crates/rustfilt) for readable Rust names,
   `cargo install rustfilt`
+- Optional: `llvm-objdump`, part of LLVM, for [`:Uops asm` on a compiled file](#compiled-files)
 
 `:checkhealth uops` checks each of these.
 
@@ -117,7 +120,7 @@ require("uops").setup({
 | `inline_column` | Window column the inline timings are aligned to. Longer lines push them right. |
 | `filetypes` | Filetypes that get the mappings and the tree view. |
 | `tree` | Open assembly buffers folded to one line per function (see [Tree view](#tree-view)). `false` leaves your fold settings alone. |
-| `demangle` | Demangle the output of `:Uops asm` for Rust files. |
+| `demangle` | Demangle the output of `:Uops asm` for Rust files and compiled files. |
 | `uarch` | A uops.info microarchitecture such as `"ZEN4"`, or a list such as `{ "ADL-P", "ADL-E" }`. Overrides detection. |
 
 Microarchitecture names are the ones uops.info uses: `CON WOL NHM WSM SNB IVB HSW BDW SKL SKX KBL
@@ -132,10 +135,11 @@ ZEN4 ZEN5`.
 | `:Uops inline` | Toggle inline timings in the current buffer. |
 | `:Uops source` | Jump to the source line the current instruction was compiled from. |
 | `:Uops asm [args]` | Build the current Rust or C file to assembly and open it at the current line. |
+| `:Uops asm BINARY [function ...]` | Disassemble a [compiled file](#compiled-files), or only the named functions of it. |
 | `:Uops definition` | Jump to the label named on the current line. |
 | `:Uops demangle` | Replace the mangled Rust names in the current buffer with readable ones. One undo restores them. |
 | `:Uops refresh` | Delete the cache so the next lookup fetches fresh data. |
-| `:checkhealth uops` | Check the requirements: Neovim, `curl`, the detected CPU, the cache, the compilers, rustfilt, asm-lsp and its diagnostics setting. |
+| `:checkhealth uops` | Check the requirements: Neovim, `curl`, the detected CPU, the cache, the compilers, rustfilt, llvm-objdump, asm-lsp and its diagnostics setting. |
 
 `require("uops").hover()`, `require("uops").source()`, `require("uops").definition()`,
 `require("uops").inline()`, `require("uops").demangle()` and
@@ -198,6 +202,48 @@ Neovim takes some short `.s` files for VAX assembly (filetype `vmasm`), and the 
 attach to those. `:Uops asm` corrects that for its own output; for files you open by hand, set
 `vim.g.asmsyntax = "asm"`.
 
+## Compiled files
+
+When the first word after `asm` is an existing file that is not Rust or C source, it is disassembled
+instead, whatever buffer you are in:
+
+```
+:Uops asm target/release/server
+:Uops asm target/release/server server::handle_request main
+```
+
+The first form opens the whole file at the top, the second only the named functions, at the first
+one. Write a name as the disassembly shows it: with its path for Rust (`server::main`), with its
+arguments for C++ (`parse(char const*)`), and with a backslash before each space. With
+`demangle = false` names are shown, and must be given, mangled.
+
+This runs `llvm-objdump -d --no-show-raw-insn --demangle`. The result is kept in
+`stdpath("cache")/uops-asm`, so an unchanged file opens at once the next time, and a rebuilt one is
+disassembled again. Each rebuild adds a file there; you can delete them at any time.
+
+`:Uops definition` goes to the address in a call or branch, such as `je 0x1431f <main+0x4f>`, so it
+finds the right one of several functions with the same name. The section headings stay visible
+between the folds.
+
+Limits:
+
+- At most 16 MB of disassembly, about 400,000 lines, is opened. Above that, name the functions you
+  want. This depends on the amount of code, not on the size of the file.
+- There are no source lines, also when the file has debug info.
+- A stripped file has no function names left. Each section is one fold, and only sections (`.text`)
+  and library functions (`puts@plt`) can be named.
+- In an object file (`.o`) a call to a function elsewhere has no address until it is linked. It is
+  printed with the address of the next instruction, or of the call itself on AArch64.
+  `:Uops definition` does not follow such an address and says so.
+- Files for a CPU that is neither x86 nor AArch64, such as RISC-V, open without timings.
+- asm-lsp needs much longer to read a disassembly than compiler output, about 10 seconds for 70,000
+  lines. The timings do not wait for it.
+- Use `:Uops asm` rather than a disassembly you made yourself. The jumps work in the output of GNU
+  `objdump -d`, but it leaves out the operand size and the timings can be wrong: `push -0x4e0(%rbp)`
+  is taken for a 16-bit push. In your own llvm-objdump output an instruction with a `lock` prefix
+  shows the timings without it. Listings made with `-l`, `-S`, `--symbolize-operands` or
+  `--no-addresses` are not supported.
+
 ## Tree view
 
 Assembly buffers open folded, with one line per function:
@@ -246,7 +292,7 @@ Limits:
 `:Uops definition` goes to the definition of the label named on the current line: the start of
 the function for a `call`, the block for a jump, the data for a `lea`. The cursor can be anywhere
 on the line; with several labels on one line the one under the cursor wins. It works on mangled,
-demangled and local (`.LBB0_3`) names. A name that is not defined in the file, such as a function
+demangled and local (`.LBB0_3`) names, and on the addresses in a disassembly. A name that is not defined in the file, such as a function
 in another crate, is handed to the language server's `textDocument/definition`.
 
 ## Inline timings
@@ -325,7 +371,8 @@ microarchitecture you care about.
 
 ## Limits
 
-- Timings are for x86 and x86-64 only, because that is what uops.info measures. In an AArch64 file
+- Timings are for x86 and x86-64 only, because that is what uops.info measures. A disassembly names
+  its CPU, and any other gets none. In an AArch64 file
   the source lines, the label jumps and the language server's part of the hover work; the hover
   says there are no measurements and no inline timings are drawn.
 - A file counts as AArch64 when its first 2,000 lines hold an AArch64 disassembly header, an

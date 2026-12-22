@@ -1,10 +1,17 @@
 local demangle = require("uops.demangle")
 local source = require("uops.source")
+local tree = require("uops.tree")
 
 local M = {}
 
 -- Outside the timing cache, which `:Uops refresh` deletes.
 M.dir = vim.fs.joinpath(vim.fn.stdpath("cache"), "uops-asm")
+
+-- The most disassembly to open, in bytes. The output is measured while it is written, not the binary: debug info and data
+-- make a binary large without adding a line here, and a few functions of a huge one are short.
+-- shortcut: 16 MB, about 400,000 lines, for which Neovim did not respond for 0.5 to 1.0 s with a language server attached,
+-- raise it when the folds are built in pieces and the server no longer gets the whole text at once.
+M.limit = 16 * 2 ^ 20
 
 -- From the start of a build until its result is open, so that an older result never replaces a newer one.
 local running = false
@@ -198,7 +205,8 @@ local function names(text, cb)
 	end)
 end
 
-local function show(win, out, path, lnum, root)
+-- `find` gives the row to land on, once the file is the current buffer.
+local function enter(win, out, find)
 	win = vim.api.nvim_win_is_valid(win) and win or vim.api.nvim_get_current_win()
 	vim.api.nvim_win_call(win, function()
 		vim.cmd("normal! m'")
@@ -212,13 +220,19 @@ local function show(win, out, path, lnum, root)
 		if vim.bo.filetype == "vmasm" then
 			vim.bo.filetype = "asm"
 		end
-		local row = source.find(vim.api.nvim_get_current_buf(), path, lnum)
-		vim.api.nvim_win_set_cursor(0, { row or 1, 0 })
+		vim.api.nvim_win_set_cursor(0, { find() or 1, 0 })
 		vim.cmd("normal! zv")
+	end)
+end
+
+local function show(win, out, path, lnum, root)
+	enter(win, out, function()
+		local row = source.find(vim.api.nvim_get_current_buf(), path, lnum)
 		if not row then
 			local hint = root and " (a file of another target needs --bin, --example or --test NAME)" or ""
 			vim.notify(("uops: no instruction maps to line %d%s"):format(lnum, hint), vim.log.levels.WARN)
 		end
+		return row
 	end)
 end
 
@@ -238,6 +252,30 @@ local function fail(result, tool, root)
 	vim.api.nvim_set_current_win(win)
 	local why = result.signal ~= 0 and "signal " .. result.signal or "exit code " .. result.code
 	vim.notify(("uops: %s failed (%s)"):format(tool, why), vim.log.levels.ERROR)
+end
+
+local function blocked(tool)
+	if vim.fn.executable(tool) == 0 then
+		vim.notify(("uops: %s not found"):format(tool), vim.log.levels.ERROR)
+		return true
+	elseif running then
+		vim.notify("uops: a build is already running", vim.log.levels.WARN)
+		return true
+	end
+end
+
+local function start(cmd, opts, finish)
+	local process = vim.system(
+		cmd,
+		opts,
+		vim.schedule_wrap(function(result)
+			attempt(function()
+				finish(result)
+			end)
+		end)
+	)
+	running = true
+	return process
 end
 
 local function build(path, args, raw, done)
@@ -271,30 +309,137 @@ local function build(path, args, raw, done)
 			vim.log.levels.ERROR
 		)
 	end
-	vim.system(
-		cmd,
-		{ cwd = root, text = true, env = { CARGO_TERM_COLOR = "never" } },
-		vim.schedule_wrap(function(result)
-			attempt(function()
-				finish(result)
-			end)
-		end)
-	)
-	running = true
+	start(cmd, { cwd = root, text = true, env = { CARGO_TERM_COLOR = "never" } }, finish)
 end
 
---- `rustnames`: whether to demangle the output of a Rust file.
+-- The file that the first word names, unless it is source code.
+local function compiled(word)
+	local path = word and vim.fn.fnamemodify(word, ":p")
+	local stat = path and vim.uv.fs_stat(path)
+	local lang = stat and vim.filetype.match({ filename = path })
+	if stat and stat.type == "file" and lang ~= "rust" and lang ~= "c" then
+		return path, stat
+	end
+end
+
+local function disassemble(win, path, stat, args, rustnames)
+	local names, typed = vim.list_slice(args, 2), args[1]:gsub(" ", "\\ ")
+	-- The key is the binary's path, size and modification time, the demangling and the functions, so a rebuilt binary
+	-- is disassembled again and an unchanged one opens at once.
+	local key = { stat.size, stat.mtime.sec, stat.mtime.nsec, tostring(rustnames), unpack(names) }
+	local out, short = M.output(path, key), vim.fs.basename(path)
+	local function open()
+		when_normal(function()
+			enter(win, out, function()
+				for _, name in ipairs(names) do
+					for _, fn in ipairs(tree.functions(0)) do
+						if fn.name == name then
+							return fn.first
+						end
+					end
+				end
+			end)
+		end)
+	end
+	-- The output gets the second in which the binary was made as its own time. Any later write to it gives it another.
+	local made = vim.uv.fs_stat(out)
+	if made and made.size > 0 and made.mtime.sec == stat.mtime.sec and made.mtime.nsec == 0 then
+		return attempt(open)
+	elseif blocked("llvm-objdump") then
+		return
+	end
+	local cmd = { "llvm-objdump", "-d", "--no-show-raw-insn", rustnames and "--demangle" or nil }
+	for _, name in ipairs(names) do
+		-- The first option splits its value at commas, and the second is new in LLVM.
+		cmd[#cmd + 1] = (name:find(",", 1, true) and "--disassemble=" or "--disassemble-symbols=") .. name
+	end
+	cmd[#cmd + 1] = path
+	local part = ("%s.%d.part"):format(out, vim.uv.os_getpid())
+	local file = assert(io.open(part, "wb"))
+	local rest, size, found, broken, process = "", 0, false, nil, nil
+	process = start(cmd, {
+		-- With a debuginfod server set, as on Arch, a stripped binary is replaced by its debug file, which has no code.
+		env = { DEBUGINFOD_URLS = "" },
+		stdout = function(_, data)
+			size = size + #(data or "")
+			if size > M.limit then
+				if process then
+					process:kill("sigkill")
+					process = nil
+				end
+				return
+			end
+			-- Written piece by piece, because all of it at once is a freeze. LLVM writes the `lock` prefix as an instruction
+			-- of its own and the timings depend on it, so no piece ends with a line that could be one.
+			local text = rest .. (data or "")
+			local whole = data and (text:match("^.*[^k]\n") or "") or text
+			rest = text:sub(#whole + 1)
+			found = found or ("\n" .. whole):find("\n%x+ <") ~= nil
+			local ok, err = file:write((whole:gsub("(\tlock)\n%s*%x+:%s+", "%1 ")))
+			broken = broken or not ok and err
+		end,
+	}, function(result)
+		running = false
+		local ok, reason = file:close()
+		broken = broken or not ok and reason
+		local missing = {}
+		for name in result.stderr:gmatch("missing symbol ([^\n]*)") do
+			missing[#missing + 1] = name
+		end
+		local err
+		if size > M.limit then
+			err = ("the disassembly of %s is over %d MB, name the functions you want: :Uops asm %s NAME"):format(
+				short,
+				M.limit / 2 ^ 20,
+				typed
+			)
+		elseif result.code ~= 0 or result.signal ~= 0 then
+			err = result.stderr:match("error: ([^\n]*)")
+				or ("llvm-objdump failed (exit code %d, signal %d)"):format(result.code, result.signal)
+		elseif not found then
+			err = #names == 0 and short .. " has no code to disassemble"
+				or ("no function named %s in %s"):format(table.concat(names, " or "), short)
+		else
+			err = broken
+		end
+		if err then
+			vim.uv.fs_unlink(part)
+			return vim.notify("uops: " .. err, vim.log.levels.ERROR)
+		end
+		assert(vim.uv.fs_utime(part, stat.mtime.sec, stat.mtime.sec))
+		assert(vim.uv.fs_rename(part, out))
+		open()
+		if #missing > 0 then
+			vim.notify(
+				("uops: no function named %s in %s"):format(table.concat(missing, " or "), short),
+				vim.log.levels.WARN
+			)
+		end
+	end)
+	vim.notify("uops: disassembling…")
+end
+
+--- `rustnames`: whether to demangle the output of a Rust file, and the names in a binary.
 function M.run(args, rustnames)
 	local win, path = vim.api.nvim_get_current_win(), vim.api.nvim_buf_get_name(0)
 	local lnum, modified = vim.api.nvim_win_get_cursor(win)[1], vim.bo.modified
+	local binary, stat = compiled(args[1])
+	if binary then
+		return attempt(function()
+			vim.fn.mkdir(M.dir, "p")
+			disassemble(win, binary, stat, args, rustnames)
+		end)
+	end
+	local word = args[1] or ""
+	if (word:find("^[/.~]") or word:find("^[^-].*/")) and not vim.uv.fs_stat(vim.fn.fnamemodify(word, ":p")) then
+		return vim.notify("uops: no such file: " .. word, vim.log.levels.ERROR)
+	end
 	local raw = vim.fn.tempname()
 	local cmd, root = M.command(path, args, raw)
 	if not cmd then
 		return vim.notify("uops: only Rust and C files can be built", vim.log.levels.WARN)
-	elseif vim.fn.executable(cmd[1]) == 0 then
-		return vim.notify(("uops: %s not found"):format(cmd[1]), vim.log.levels.ERROR)
-	elseif running then
-		return vim.notify("uops: a build is already running", vim.log.levels.WARN)
+	elseif blocked(cmd[1]) then
+		return
 	end
 	attempt(function()
 		vim.fn.mkdir(M.dir, "p")
