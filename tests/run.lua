@@ -132,7 +132,11 @@ io.open = function()
 end
 local host = cpu.detect()
 io.open = open
-check("ARM host has no x86 id", vim.inspect({ host.id, host.archs, host.name }), vim.inspect({ nil, nil, "ARMv8 Processor rev 0 (v8l)" }))
+check(
+	"ARM host has no x86 id",
+	vim.inspect({ host.id, host.archs, host.name }),
+	vim.inspect({ nil, nil, "ARMv8 Processor rev 0 (v8l)" })
+)
 
 local index
 data.get("instructions.csv", forms.index, function(value, err)
@@ -258,7 +262,79 @@ local conditions = buffer([[
 	cset	w0, cs
 	csel	x0, x1, x2, al
 	ret]])
+-- Real output for one-line functions. The clang store, multiply and load leave out their `// %bb.0:` lines.
+local rust_add = buffer([[
+	.globl	add
+	.p2align	2
+	.type	add,@function
+add:
+	.cfi_startproc
+	add	x0, x1, x0
+	ret]])
+local rust_float = buffer("f:\n\t.cfi_startproc\n\tfmul\td0, d0, d1\n\tret")
+local clang_float = buffer([[
+	.globl	f                               // -- Begin function f
+f:                                      // @f
+	.cfi_startproc
+// %bb.0:
+	fmul	d0, d0, d1
+	ret]])
+local clang_store = buffer("s:\n\tstr\tw1, [x0]\n\tret")
+local clang_multiply = buffer("m:\n\tmov\tw8, #7                          // =0x7\n\tmadd\tw0, w1, w0, w8\n\tret")
+local clang_load = buffer("l:\n\tldp\tw8, w9, [x0]\n\tadd\tw0, w9, w8\n\tret")
+-- clang, for C with globals named `si` and `dx`; its `// %bb` lines are left out so that the operands decide.
+local register_names = buffer([[
+g:
+	cmp	w1, #1
+	b.lt	.LBB0_4
+	adrp	x9, dx
+	adrp	x10, si
+	mov	w8, wzr
+	ldr	w12, [x9, :lo12:dx]
+	ldr	w10, [x10, :lo12:si]
+	ret]])
+-- gcc -O2 -S -masm=intel, for functions that tail-call x0, x1 and w2.
+local tail_calls = buffer([[
+	.intel_syntax noprefix
+	.globl	"a"
+"a":
+	.cfi_startproc
+	jmp	"x0"@PLT
+"b":
+	jmp	"x1"@PLT
+"c":
+	jmp	"w2"@PLT]])
+-- gcc -O2 -S -masm=intel, for `int x0, x1, w2; int f(void) { return x0 + x1 * w2; }`.
+local globals = buffer([[
+"f":
+	mov	eax, DWORD PTR "x1"[rip]
+	imul	eax, DWORD PTR "w2"[rip]
+	add	eax, DWORD PTR "x0"[rip]
+	ret]])
+local nasm = buffer([[
+section .data
+table:	dq x0, x1
+	dq x1, x0
+other	dq x0, x1
+section .text
+extern x0, x1
+global main
+main:
+	call x0
+	ret]])
 for name, case in pairs({
+	["rustc integer function"] = { rust_add, true },
+	["rustc float function"] = { rust_float, true },
+	["clang float function"] = { clang_float, true },
+	["clang store"] = { clang_store, true },
+	["clang multiply"] = { clang_multiply, true },
+	["clang load"] = { clang_load, true },
+	["symbols named si and dx"] = { register_names, true },
+	["Intel tail calls to x0"] = { tail_calls, false },
+	["Intel globals named x0"] = { globals, false },
+	["nasm table of x0"] = { nasm, false },
+	["x86 disassembly header"] = { buffer("a.o:\tfile format elf64-x86-64\n\n       0:      \tret"), false },
+	["Go x86 SSE"] = { buffer("\tPXOR X0, X1\n\tPXOR X1, X2\n\tRET"), false },
 	["compiler output"] = { aarch64, true },
 	["disassembly header"] = { dump, true },
 	[".arch directive"] = { buffer("\t.arch armv8-a\n\tret"), true },
@@ -313,17 +389,35 @@ for name, case in pairs({ aarch64 = { aarch64, false }, intel = { intel, true } 
 	check("timed " .. name, uops.timed(case[1]), case[2])
 end
 
-local shown, warned, fetched = nil, {}, false
+local shown, warned, fetched, provider = nil, {}, 0, nil
 vim.lsp.util.open_floating_preview = function(text)
 	shown = table.concat(text, "\n")
 end
 vim.notify = function(text)
 	warned[#warned + 1] = text
 end
-data.get = function()
-	fetched = true
+data.get = function(name, _, cb)
+	fetched = fetched + 1
+	cb(name == "instructions.csv" and index or {})
 end
-vim.api.nvim_set_current_buf(aarch64)
+vim.api.nvim_set_decoration_provider = function(_, callbacks)
+	provider = callbacks
+end
+uops.setup({ uarch = "ZEN4", inline = true })
+
+local function open_file(from)
+	vim.cmd.edit(vim.fn.tempname() .. ".s")
+	vim.api.nvim_buf_set_lines(0, 0, -1, false, vim.api.nvim_buf_get_lines(from, 0, -1, false))
+	vim.bo.modified = false
+	vim.bo.filetype = "asm"
+	vim.wait(1000, function()
+		return vim.b.uops_inline ~= nil
+	end)
+	return vim.api.nvim_get_current_buf()
+end
+
+local arm_file = open_file(aarch64)
+check("aarch64 file is attached", vim.b.uops_inline, true)
 vim.api.nvim_win_set_cursor(0, { 14, 0 })
 uops.hover()
 check(
@@ -331,9 +425,20 @@ check(
 	shown,
 	"`/rust/deps/hashbrown-0.16.1/src/raw/mod.rs:2794`\n---\nuops.info has no ARM measurements"
 )
+uops.inline(false)
 uops.inline(true)
 check("aarch64 inline", table.concat(warned, "\n"), "uops: uops.info has no ARM measurements")
-check("aarch64 fetches nothing", fetched, false)
+check("aarch64 fetches nothing", fetched, 0)
+
+local x86_file = open_file(intel)
+check("x86 file fetches the tables", fetched, 2)
+check("x86 file is drawn", provider.on_win(nil, nil, x86_file), true)
+check("aarch64 file is not drawn", provider.on_win(nil, nil, arm_file), false)
+
+vim.api.nvim_buf_set_lines(arm_file, 0, -1, false, { "\tmovq\t%rdi, %rax", "\tretq" })
+check("arm after an edit to x86", arm.detect(arm_file), false)
+vim.api.nvim_buf_set_lines(arm_file, 0, -1, false, { "\tadd\tx0, x1, x0", "\tret" })
+check("arm after an edit back", arm.detect(arm_file), true)
 
 print(("%d/%d passed"):format(total - failed, total))
 os.exit(failed == 0 and 0 or 1)

@@ -210,9 +210,15 @@ microarchitecture you care about.
 
 - Timings are for x86 and x86-64 only, because that is what uops.info measures. In an AArch64 file
   the source lines, the label jumps and the language server's part of the hover work; the hover
-  says there are no measurements and no inline timings are drawn. A file counts as AArch64 when a
-  disassembly header or `.arch` directive says so, or when at least three instructions use `x0`-`x30`
-  or `w0`-`w30` and none uses an x86 register. 32-bit ARM is not supported.
+  says there are no measurements and no inline timings are drawn.
+- A file counts as AArch64 when its first 2,000 lines hold an AArch64 disassembly header, an
+  `.arch armv8` or `armv9` directive, or the `// %bb.` comments clang writes for AArch64. Otherwise
+  lines with AArch64 registers are weighed against lines with x86 registers or x86 instructions
+  such as `call`, and one line is enough when nothing speaks for x86. A snippet with neither, such
+  as a lone `ret`, is taken for x86.
+- Not recognised as AArch64: Go assembly, upper-case register names, and hand-written files that
+  hide the registers behind macros (`#define z x0`). RISC-V files, whose registers are also named
+  `x0`-`x31`, can be taken for AArch64. 32-bit ARM is not supported.
 - asm-lsp describes the instruction set named in its config. For AArch64 definitions set
   `instruction_set = "arm64"` in a `.asm-lsp.toml` in the project; with `"x86-64"` it explains the
   x86 instruction of the same name.

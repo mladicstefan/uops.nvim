@@ -255,8 +255,8 @@ function M.inline(enable)
 		enable = not vim.b.uops_inline
 	end
 	vim.b.uops_inline = enable
-	if enable and arm.detect(0) then
-		return vim.notify("uops: uops.info has no ARM measurements", vim.log.levels.WARN)
+	if arm.detect(0) then
+		return enable and vim.notify("uops: uops.info has no ARM measurements", vim.log.levels.WARN)
 	end
 	if enable and not M.host().archs then
 		return vim.notify("uops: unsupported CPU, set `uarch` in setup()", vim.log.levels.WARN)
