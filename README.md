@@ -45,6 +45,8 @@ output with demangled symbol names. AArch64 output works too, without the timing
   function can be scanned for its expensive lines.
 - Maps an instruction back to the source line it was compiled from, when the assembly carries
   debug info, and jumps there.
+- Builds the assembly of the Rust or C file you are editing and opens it at the instruction that
+  came from the line under the cursor.
 - Jumps from a call or branch to the label it names, including demangled names that a language
   server cannot follow.
 - Keeps the normal hover: the `textDocument/hover` answer of any attached language server, for
@@ -64,6 +66,7 @@ output with demangled symbol names. AArch64 output works too, without the timing
 - Optional: [asm-lsp](https://github.com/bergercookie/asm-lsp) for the instruction definitions,
   with its diagnostics off (see [below](#demangled-output-and-asm-lsp-errors))
 - Optional: assembly compiled with debug info (`-g`) for the source lines
+- Optional: `cargo`, `rustc` and `cc` for [`:Uops asm`](#assembly-from-source)
 
 `:checkhealth uops` checks each of these.
 
@@ -77,8 +80,10 @@ require("uops").setup()
 With lazy.nvim:
 
 ```lua
-{ "mladicstefan/uops.nvim", ft = { "asm", "nasm" }, opts = {} }
+{ "mladicstefan/uops.nvim", ft = { "asm", "nasm" }, cmd = "Uops", opts = {} }
 ```
+
+`cmd` makes `:Uops asm` available in a Rust or C buffer before any assembly file was opened.
 
 ## Configuration
 
@@ -117,12 +122,61 @@ ZEN4 ZEN5`.
 | `:Uops` | Show the hover for the current line. |
 | `:Uops inline` | Toggle inline timings in the current buffer. |
 | `:Uops source` | Jump to the source line the current instruction was compiled from. |
+| `:Uops asm [args]` | Build the current Rust or C file to assembly and open it at the current line. |
 | `:Uops definition` | Jump to the label named on the current line. |
 | `:Uops refresh` | Delete the cache so the next lookup fetches fresh data. |
-| `:checkhealth uops` | Check the requirements: Neovim, `curl`, the detected CPU, the cache, asm-lsp and its diagnostics setting. |
+| `:checkhealth uops` | Check the requirements: Neovim, `curl`, the detected CPU, the cache, the compilers, asm-lsp and its diagnostics setting. |
 
-`require("uops").hover()`, `require("uops").source()`, `require("uops").definition()` and
-`require("uops").inline()` are the functions behind them, for your own mappings.
+`require("uops").hover()`, `require("uops").source()`, `require("uops").definition()`,
+`require("uops").inline()` and `require("uops").asm({ "--bin", "server" })` are the functions behind
+them, for your own mappings.
+
+## Assembly from source
+
+`:Uops asm` in a Rust or C file compiles that file in the background, opens the assembly in the same
+window and puts the cursor on the first instruction that came from the line you were on. A line that
+produced no code goes to the next one that did. Ctrl-O returns to the source. The file on disk is
+what gets built, so save first. Compiler errors go to the quickfix list. If you are typing when the
+build ends, the result opens once you are back in normal mode.
+
+| File | Command |
+|------|---------|
+| Rust, with a `Cargo.toml` above it | `cargo rustc --release` |
+| Rust, no `Cargo.toml` | `rustc -O` |
+| C | `cc -O2` |
+
+Words after `asm` are passed on. For a crate, words before a `--` go to cargo and words after it to
+rustc:
+
+```
+:Uops asm --bin server
+:Uops asm -- -C target-cpu=native
+```
+
+Without a `Cargo.toml` every word goes straight to `rustc` or `cc`, so leave the `--` out:
+`:Uops asm -C target-cpu=native`.
+
+A package with both a library and a binary fails with "extra arguments to `rustc` can only be passed
+to one target". Name the one you want: `:Uops asm --lib` or `:Uops asm --bin NAME`. A file that is
+not part of the default target needs the same: `--example NAME` or `--test NAME`. Without it the
+default target opens and the message says that no instruction maps to your line.
+
+With link-time optimisation (`lto` in the release profile) or several codegen units rustc writes
+several assembly files, which cannot be shown as one. For a crate with `lto = "thin"`, use
+`:Uops asm --config profile.release.lto=false`.
+
+The build carries line tables only (`-C debuginfo=line-tables-only`, `-g1` for C), and the
+`.debug_*` sections are removed before the file opens, which keeps it small and the language server
+fast. Crates are built with `codegen-units=1` to get one file, so inlining can differ slightly from
+your normal release build. This build also replaces `target/release/NAME` until the next
+`cargo build --release`.
+
+The output is written to `stdpath("cache")/uops-asm`, one file per source file and arguments, and
+replaced on every run. When nothing changed, cargo skips the build and the file opens at once.
+
+Neovim takes some short `.s` files for VAX assembly (filetype `vmasm`), and the plugin does not
+attach to those. `:Uops asm` corrects that for its own output; for files you open by hand, set
+`vim.g.asmsyntax = "asm"`.
 
 ## Labels
 

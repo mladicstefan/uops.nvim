@@ -1,5 +1,6 @@
 local arm = require("uops.arm")
 local asm = require("uops.asm")
+local build = require("uops.build")
 local cpu = require("uops.cpu")
 local data = require("uops.data")
 local forms = require("uops.forms")
@@ -264,6 +265,10 @@ function M.inline(enable)
 	warm()
 end
 
+function M.asm(args)
+	build.run(args or {})
+end
+
 function M.refresh()
 	data.clear()
 	host, ready, brief = nil, nil, {}
@@ -325,16 +330,37 @@ function M.setup(opts)
 		inline = M.inline,
 		refresh = M.refresh,
 	}
-	vim.api.nvim_create_user_command("Uops", function(cmd)
-		local run = commands[cmd.args ~= "" and cmd.args or "hover"]
-		if not run then
-			return vim.notify("uops: unknown subcommand " .. cmd.args, vim.log.levels.ERROR)
+	for name, run in pairs(commands) do
+		commands[name] = function(args)
+			if #args > 0 then
+				return vim.notify(("uops: %s takes no arguments"):format(name), vim.log.levels.ERROR)
+			end
+			run()
 		end
-		run()
+	end
+	commands.asm = M.asm
+	vim.api.nvim_create_user_command("Uops", function(cmd)
+		local name = cmd.fargs[1] or "hover"
+		local run = commands[name]
+		if not run then
+			return vim.notify("uops: unknown subcommand " .. name, vim.log.levels.ERROR)
+		end
+		run(vim.list_slice(cmd.fargs, 2), cmd)
 	end, {
-		nargs = "?",
-		complete = function()
-			return vim.tbl_keys(commands)
+		nargs = "*",
+		range = true,
+		complete = function(lead, line, pos)
+			local typed = line:sub(1, pos)
+			if typed:find("%f[%a]Uo?p?s?%s+asm%s") then
+				return vim.tbl_map(function(file)
+					return (file:gsub("[\\ ]", "\\%0"))
+				end, vim.fn.getcompletion(lead, "file"))
+			elseif not typed:find("%f[%a]Uo?p?s?%s+%S*$") then
+				return {}
+			end
+			return vim.tbl_filter(function(name)
+				return vim.startswith(name, lead)
+			end, vim.tbl_keys(commands))
 		end,
 	})
 	vim.iter(vim.api.nvim_list_bufs()):each(attach)

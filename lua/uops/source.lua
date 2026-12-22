@@ -1,6 +1,24 @@
+local asm = require("uops.asm")
+
 local M = {}
 
 local cache = {}
+
+-- Compilers write `é` as `\303\251` and `"` as `\"`; the latter becomes a NUL until the quoted strings are split.
+local function unescape(text)
+	return (
+		text:gsub("\\(.)([0-7]?[0-7]?)", function(char, digits)
+			if char:find("[0-7]") then
+				return string.char(tonumber(char .. digits, 8) % 256)
+			end
+			return (char == '"' and "\0" or char) .. digits
+		end)
+	)
+end
+
+local function normalize(path)
+	return vim.fs.normalize(path, { expand_env = false })
+end
 
 local function files(buf)
 	local tick = vim.api.nvim_buf_get_changedtick(buf)
@@ -10,9 +28,11 @@ local function files(buf)
 		for _, line in ipairs(vim.api.nvim_buf_get_lines(buf, 0, -1, false)) do
 			local id, rest = line:match("^%s*%.file%s+(%d+)%s+(.*)$")
 			if id then
+				rest = unescape(rest)
 				local dir, name = rest:match('^"([^"]*)"%s+"([^"]*)"')
 				name = name or rest:match('^"([^"]*)"')
-				entry.paths[tonumber(id)] = (dir and name:sub(1, 1) ~= "/") and vim.fs.joinpath(dir, name) or name
+				name = (dir and name:sub(1, 1) ~= "/") and vim.fs.joinpath(dir, name) or name
+				entry.paths[tonumber(id)] = name and normalize((name:gsub("%z", '"')))
 			end
 		end
 		cache[buf] = entry
@@ -31,6 +51,25 @@ function M.locate(buf, row)
 			return
 		end
 	end
+end
+
+function M.find(buf, path, lnum)
+	path = normalize(path)
+	local ids = {}
+	for id, name in pairs(files(buf)) do
+		ids[id] = name == path or (name:sub(1, 1) ~= "/" and vim.endswith(path, "/" .. name))
+	end
+	local nearest, found, pending
+	for row, line in ipairs(vim.api.nvim_buf_get_lines(buf, 0, -1, false)) do
+		local id, at = line:match("^%s*%.loc%s+(%d+)%s+(%d+)")
+		if id then
+			at = ids[tonumber(id)] and tonumber(at)
+			pending = at and at >= lnum and (not nearest or at < nearest) and at
+		elseif pending and asm.parse(line) then
+			nearest, found, pending = pending, row, nil
+		end
+	end
+	return found
 end
 
 function M.describe(buf, row)

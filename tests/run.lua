@@ -2,6 +2,7 @@ vim.opt.rtp:prepend(vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:
 
 local arm = require("uops.arm")
 local asm = require("uops.asm")
+local build = require("uops.build")
 local cpu = require("uops.cpu")
 local data = require("uops.data")
 local forms = require("uops.forms")
@@ -109,13 +110,18 @@ local cpus = {
 	[{ "ARM", 8, 1, 0 }] = "",
 }
 
-local failed, total = 0, 0
+local failed, total, skipped = 0, 0, 0
 local function check(label, got, want)
 	total = total + 1
 	if got ~= want then
 		failed = failed + 1
 		print(("FAIL %s\n  want %s\n  got  %s"):format(vim.inspect(label), want, got))
 	end
+end
+
+local function skip(label)
+	skipped = skipped + 1
+	print("SKIP " .. label)
 end
 
 for id, want in pairs(cpus) do
@@ -440,5 +446,351 @@ check("arm after an edit to x86", arm.detect(arm_file), false)
 vim.api.nvim_buf_set_lines(arm_file, 0, -1, false, { "\tadd\tx0, x1, x0", "\tret" })
 check("arm after an edit back", arm.detect(arm_file), true)
 
-print(("%d/%d passed"):format(total - failed, total))
+local tmp = vim.fn.tempname()
+local function write(name, text)
+	local path = vim.fs.joinpath(tmp, name)
+	vim.fn.mkdir(vim.fs.dirname(path), "p")
+	vim.fn.writefile(vim.split(text, "\n"), path)
+	return path
+end
+local program = 'fn main() {\n    let n = std::env::args().count();\n\n    println!("{}", n * 3);\n}'
+local crate = write("crate/src/main.rs", program)
+write("crate/Cargo.toml", '[package]\nname = "uops-test"\nversion = "0.1.0"\nedition = "2021"')
+local loose = write("loose.rs", program)
+local c = write(
+	"sum.c",
+	"int sum(int *a, int n) {\n\tint s = 0;\n\tfor (int i = 0; i < n; i++)\n\t\ts += a[i];\n\treturn s;\n}"
+)
+build.dir = vim.fs.joinpath(tmp, "out")
+vim.fn.mkdir(build.dir, "p")
+
+local cargo = "cargo rustc --release --message-format=json "
+local cargo_flags = "-- --emit asm=o.s -C debuginfo=line-tables-only -C codegen-units=1"
+for _, case in ipairs({
+	{ crate, "", cargo .. cargo_flags, vim.fs.joinpath(tmp, "crate") },
+	{ crate, "--bin a", cargo .. "--bin a " .. cargo_flags, vim.fs.joinpath(tmp, "crate") },
+	{
+		crate,
+		"--lib -- -C target-cpu=native",
+		cargo .. "--lib " .. cargo_flags .. " -C target-cpu=native",
+		vim.fs.joinpath(tmp, "crate"),
+	},
+	{ loose, "--test", "rustc -O -C debuginfo=line-tables-only --emit asm -o o.s --test " .. loose },
+	{ c, "-m32 -DN=1", "cc -O2 -g1 -S -o o.s -m32 -DN=1 " .. c },
+	{ "/a/b.cpp", "", false },
+	{ "", "", false },
+}) do
+	local cmd, cwd = build.command(case[1], vim.split(case[2], " ", { trimempty = true }), "o.s")
+	check("command " .. case[1] .. " " .. case[2], cmd and table.concat(cmd, " ") or false, case[3])
+	check("cwd " .. case[1] .. " " .. case[2], cwd, case[4])
+end
+
+check(
+	"crate without an output path",
+	table.concat(build.command(crate, {}), " "),
+	(cargo .. cargo_flags:gsub("=o.s", ""))
+)
+
+local stripped = table.concat({
+	'\t.section\t.text.f,"ax",@progbits',
+	'\t.file\t1 "/src/app" "main.rs"',
+	"\t.loc\t1 10 5",
+	"\tretq",
+	'\t.section\t".rodata.cst8","aM",@progbits,8',
+	"\t.quad\t1",
+	"\t.text",
+	"\tnop",
+	'\t.section\t".note.GNU-stack","",@progbits',
+	"",
+}, "\n")
+local full = stripped
+	:gsub("\t%.text\n", '\t.section\t.debug_abbrev,"",@progbits\n\t.byte\t1\n%0')
+	:gsub("\t%.section\t%.text", '\t.section\t.debug_gdb_scripts,"aMS",@progbits,1\n\t.asciz\t"x"\n%0')
+	:gsub('\t%.section\t"%.note', '\t.section\t.debug_str,"MS",@progbits,1\n.Linfo_string0:\n\t.asciz\t"y"\n%0')
+check("strip", build.strip(full), stripped)
+check("strip twice", build.strip(stripped), stripped)
+
+local mapped = vim.api.nvim_create_buf(false, true)
+vim.api.nvim_buf_set_lines(mapped, 0, -1, false, {
+	'\t.file\t1 "/src/app" "src/main.rs"',
+	'\t.file\t2 "/src/app/src/main.rs"',
+	'\t.file\t3 "/src/other" "src/main.rs"',
+	'\t.file\t4 "in.rs"',
+	"\t.loc\t3 20 1",
+	"\tnop",
+	"\t.loc\t1 30 1",
+	"\tnop",
+	"\t.loc\t2 20 1",
+	".Ltmp0:",
+	"\t.cfi_def_cfa_offset 16",
+	"\tretq",
+	"\t.loc\t1 25 1",
+	"\tnop",
+	"\t.loc\t4 5 1",
+	"\tnop",
+	"\t.loc\t1 40 1",
+	"\t.loc\t1 41 1",
+	"\tnop",
+	"\t.loc\t1 40 2",
+	"\tnop",
+	'\t.file\t5 "/src/jos\\303\\251" "a\\"b\\\\1.c"',
+	"\t.loc\t5 1 1",
+	"\tnop",
+	'\t.file\t6 "/src/app" "src/../../up.rs"',
+	"\t.loc\t6 1 1",
+	"\tnop",
+})
+for _, case in ipairs({
+	{ "/src/app/src/main.rs", 20, 12 },
+	{ "/src/app/src/main.rs", 21, 14 },
+	{ "/src/app/src/main.rs", 30, 8 },
+	{ "/src/app/src/main.rs", 31, 21 },
+	{ "/src/app/src/main.rs", 40, 21 },
+	{ "/src/app/src/main.rs", 42, false },
+	{ '/src/josé/a"b\\1.c', 1, 24 },
+	{ "/src/up.rs", 1, 27 },
+	{ "/src/app/../up.rs", 1, 27 },
+	{ "/src/app/src/lib.rs", 20, false },
+	{ "/src/in.rs", 5, 16 },
+	{ "/src/main.rs", 5, false },
+}) do
+	check(("find %s:%d"):format(case[1], case[2]), source.find(mapped, case[1], case[2]) or false, case[3])
+end
+
+local building = "uops: building…"
+vim.cmd("filetype on")
+local function assemble(path, lnum, args)
+	vim.cmd("silent only | hide edit " .. vim.fn.fnameescape(path))
+	vim.api.nvim_win_set_cursor(0, { lnum, 0 })
+	warned = {}
+	vim.cmd("Uops asm " .. (args or ""))
+	vim.wait(60000, function()
+		return vim.startswith(vim.api.nvim_buf_get_name(0), build.dir) or (warned[#warned] or building) ~= building
+	end, 5)
+	return table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n"), vim.api.nvim_buf_get_name(0)
+end
+local function landed(label, path, lnum)
+	local row = vim.fn.line(".")
+	local at = source.locate(vim.api.nvim_get_current_buf(), row)
+	check(label .. " opens the output", vim.startswith(vim.api.nvim_buf_get_name(0), build.dir), true)
+	check(label .. " cursor", at and ("%s:%d"):format(at.path, at.lnum) or false, path .. ":" .. lnum)
+	check(label .. " cursor is on an instruction", asm.parse(vim.fn.getline(row)) ~= nil, true)
+	check(label .. " filetype", vim.bo.filetype, "asm")
+	check(label .. " has no debug sections", vim.fn.search([[\.section\s\+"\?\.debug_]], "nw"), 0)
+end
+
+if vim.fn.executable("rustc") == 0 then
+	skip("rustc")
+else
+	assemble(loose, 4)
+	landed("rustc", loose, 4)
+	vim.cmd("normal! \15")
+	check("jump back", vim.api.nvim_buf_get_name(0) .. ":" .. vim.fn.line("."), loose .. ":4")
+	assemble(loose, 4, "-C lto=thin")
+	check("rustc several files", warned[#warned]:find("several assembly files", 1, true) ~= nil, true)
+end
+
+if vim.fn.executable("cc") == 0 then
+	skip("cc")
+else
+	assemble(c, 4)
+	landed("cc", c, 4)
+	local odd = write('a b%/jos\\é"/naïve 100%#.c', "int f(int a) {\n\treturn a * 3;\n}")
+	assemble(odd, 2)
+	landed("cc odd path", odd, 2)
+	assemble(odd, 1)
+	check("cc opening line", warned[#warned], building)
+	assemble(odd, 1, "-g0")
+	check("filetype of short output with .ident", vim.bo.filetype, "asm")
+end
+
+if vim.fn.executable("cargo") == 0 then
+	skip("cargo")
+else
+	local manifest = vim.fs.joinpath(tmp, "crate/Cargo.toml")
+	local plain = vim.fn.readfile(manifest)
+	local function profile(line)
+		vim.fn.writefile(vim.list_extend({ "[profile.release]", line, "" }, plain), manifest)
+	end
+	local first, out = assemble(crate, 4)
+	landed("cargo", crate, 4)
+	profile("opt-level = 0")
+	local second = assemble(crate, 4)
+	vim.fn.writefile(plain, manifest)
+	check("cargo setting switched", second ~= first, true)
+	check("cargo setting switched back", assemble(crate, 4) == first, true)
+	vim.env.RUSTFLAGS = "-C opt-level=0"
+	second = assemble(crate, 4)
+	vim.env.RUSTFLAGS = nil
+	check("RUSTFLAGS set", second ~= first, true)
+	check("RUSTFLAGS unset", assemble(crate, 4) == first, true)
+	vim.fn.writefile({}, out)
+	check("emptied output", assemble(crate, 4) == first, true)
+
+	local spawned, spawn = 0, vim.system
+	vim.system = function(...)
+		spawned = spawned + 1
+		return spawn(...)
+	end
+	assemble(crate, 4)
+	check("one cargo run is enough", spawned, 1)
+	local dir = vim.fs.joinpath(tmp, "crate/target")
+	for _, file in
+		ipairs(vim.fs.find(function(name)
+			return vim.endswith(name, ".s")
+		end, { path = dir, type = "file", limit = math.huge }))
+	do
+		vim.fs.rm(file)
+	end
+	check("cargo's file deleted", assemble(crate, 4) == first, true)
+	check("then the crate is compiled again", spawned, 3)
+	vim.system = spawn
+
+	profile('lto = "thin"')
+	assemble(crate, 4)
+	local advice = (warned[#warned]:match("several assembly files.*try :Uops asm (.*)$"))
+	check("thin LTO", advice, "--config profile.release.lto=false")
+	assemble(crate, 4, advice)
+	landed("thin LTO with the advice", crate, 4)
+	vim.fn.writefile(plain, manifest)
+
+	local example = write("crate/examples/ex.rs", program)
+	assemble(example, 4)
+	check("wrong target", warned[#warned]:find("needs --bin, --example or --test NAME", 1, true) ~= nil, true)
+	assemble(example, 4, "--example ex")
+	landed("example", example, 4)
+
+	write("crate/src/main.rs", "fn main() {\n    nope();\n}")
+	assemble(crate, 2)
+	local entry = vim.iter(vim.fn.getqflist()):find(function(item)
+		return item.valid == 1
+	end)
+	check("cargo error", entry and ("%s:%d"):format(vim.api.nvim_buf_get_name(entry.bufnr), entry.lnum), crate .. ":2")
+end
+
+-- Shell scripts in place of the compiler, to make it fail on purpose. They are not files: /tmp can be `noexec`.
+local command, script, cwd = build.command, nil, nil
+build.command = function(_, _, out)
+	return { "/bin/sh", "-c", script, "cc", "-o", out }, cwd
+end
+local emit = ([[printf '\t.file 1 "%s"\n\t.loc 1 4 1\n\tnop\n' > "$2"]]):format(c)
+
+script = ("echo '" .. c .. ":2:3: error: no' >&2; exit 1")
+assemble(c, 4)
+check("failure", warned[#warned], "uops: /bin/sh failed (exit code 1)")
+local item = vim.fn.getqflist()[1] or {}
+check("failure entry", ("%s:%s %s"):format(vim.fn.bufname(item.bufnr), item.lnum, item.text), c .. ":2 error: no")
+check("quickfix window is open", vim.fn.getqflist({ winid = 0 }).winid ~= 0, true)
+check("failure keeps the window", vim.api.nvim_buf_get_name(0), c)
+
+script = emit .. "; kill -9 $$"
+assemble(c, 4)
+check("killed compiler", warned[#warned], "uops: /bin/sh failed (signal 9)")
+check("killed compiler opens nothing", vim.api.nvim_buf_get_name(0), c)
+
+cwd = "/missing"
+for _ = 1, 2 do
+	assemble(c, 4)
+	check("compiler cannot start", #warned == 1 and warned[1]:find("^uops: ENOENT[^\n]*$") ~= nil, true)
+end
+
+script, cwd = emit, nil
+vim.cmd("hide edit " .. c)
+warned = {}
+vim.cmd("Uops asm")
+vim.cmd("Uops asm")
+check("second build", table.concat(warned, "\n"), building .. "\nuops: a build is already running")
+vim.wait(5000, function()
+	return vim.api.nvim_buf_get_name(0) ~= c
+end, 5)
+landed("script", c, 4)
+
+vim.cmd("hide edit " .. c)
+vim.wo.winfixbuf = true
+warned = {}
+vim.cmd("Uops asm")
+vim.wait(5000, function()
+	return #warned > 1
+end, 5)
+check("fixed window", warned[#warned]:find("^uops: [^\n]*E1513[^\n]*$") ~= nil, true)
+vim.wo.winfixbuf = false
+local cache = build.dir
+build.dir = c .. "/out"
+assemble(c, 4)
+check("no cache directory", #warned == 1 and warned[1]:find("^uops: [^\n]*E739[^\n]*$") ~= nil, true)
+build.dir = cache
+
+vim.fn.setline(1, "// edited")
+warned = {}
+vim.cmd("Uops asm")
+check("unsaved changes", warned[1], "uops: building… the file on disk, without your unsaved changes")
+vim.wait(5000, function()
+	return vim.api.nvim_buf_get_name(0) ~= c
+end, 5)
+check("unsaved changes are kept", vim.bo[vim.fn.bufnr(c)].modified, true)
+vim.bo[vim.fn.bufnr(c)].modified = false
+
+-- A second Neovim, because keys are only typed there: a build that ends in insert mode waits for normal mode.
+local typing = vim.fn.jobstart({ vim.v.progpath, "--clean", "--embed", "--headless" }, { rpc = true })
+local function child(code, ...)
+	return vim.rpcrequest(typing, "nvim_exec_lua", code, { ... })
+end
+local function type_during(action)
+	local gate = vim.fs.joinpath(tmp, "gate")
+	child(
+		"local s = ... require('uops.build').command = function(_, _, out) return { '/bin/sh', '-c', s, 'cc', '-o', out } end",
+		('while [ ! -e "%s" ]; do :; done; %s'):format(gate, action)
+	)
+	child("vim.cmd('silent only | edit! ' .. ...)", c)
+	child("vim.cmd('Uops asm')")
+	vim.rpcrequest(typing, "nvim_input", "Ohello")
+	write("gate", "")
+	vim.wait(300)
+	local during =
+		child("return vim.api.nvim_get_mode().mode .. #vim.api.nvim_list_wins() .. vim.api.nvim_buf_get_name(0)")
+	vim.rpcrequest(typing, "nvim_input", " there<Esc>")
+	vim.wait(300)
+	vim.fs.rm(gate)
+	return during, child("return vim.fn.getbufline(..., 1)[1]", c)
+end
+child("vim.opt.rtp:prepend(...)", vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h:h"))
+child("require('uops.build').dir = ...; require('uops').setup({ uarch = {} })", build.dir)
+local during, typed = type_during(emit)
+check("typing goes on", during, "i1" .. c)
+check("typed text", typed, "hello there")
+check("then the output opens", child("return vim.api.nvim_buf_get_name(0)"), build.output(c, {}))
+during, typed = type_during("exit 1")
+check("typing goes on after a failure", during, "i1" .. c)
+check("typed text after a failure", typed, "hello there")
+check("then the quickfix list opens", child("return #vim.api.nvim_list_wins()"), 2)
+check("and the cursor stays", child("return vim.api.nvim_buf_get_name(0)"), c)
+vim.fn.jobstop(typing)
+build.command = command
+
+vim.cmd.enew()
+vim.b.uops_inline = nil
+for _, want in ipairs({ true, false, true }) do
+	vim.cmd("Uops inline")
+	check("inline toggles", vim.b.uops_inline, want)
+end
+vim.cmd("Uops inline x")
+check("inline takes no words", vim.b.uops_inline, true)
+check("extra word", warned[#warned], "uops: inline takes no arguments")
+vim.cmd("Uops bogus x")
+check("unknown subcommand", warned[#warned], "uops: unknown subcommand bogus")
+write("with space.txt", "")
+for typed_line, want in pairs({
+	["Uops as"] = "asm",
+	["Uop as"] = "asm",
+	["1,2Uops as"] = "asm",
+	["Uops hover "] = "",
+	["Uops asm " .. tmp .. "/lo"] = loose,
+	["Uops asm " .. tmp .. "/wi"] = tmp .. "/with\\ space.txt",
+	["Uops asm " .. tmp .. "/with\\ s"] = tmp .. "/with\\ space.txt",
+}) do
+	check("complete " .. typed_line, table.concat(vim.fn.getcompletion(typed_line, "cmdline"), " "), want)
+end
+vim.fs.rm(tmp, { recursive = true })
+
+print(("%d/%d passed, %d skipped"):format(total - failed, total, skipped))
 os.exit(failed == 0 and 0 or 1)
