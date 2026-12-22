@@ -227,6 +227,7 @@ end
 
 local function show(win, out, path, lnum, root)
 	enter(win, out, function()
+		vim.b.uops_source = path
 		local row = source.find(vim.api.nvim_get_current_buf(), path, lnum)
 		if not row then
 			local hint = root and " (a file of another target needs --bin, --example or --test NAME)" or ""

@@ -153,6 +153,30 @@ function M.target(buf, row, col)
 	return best
 end
 
+--- The longest label named in `text`, and its row. Unlike `target` this takes no longer in a file with many labels.
+function M.named(buf, text)
+	local rows, ends, best = labels(buf), {}, nil
+	-- An AArch64 relocation such as `:lo12:` is not part of the name.
+	text = (" " .. text):gsub("([^%w_.$:]):[%w_]+:", "%1")
+	for at = #text, 1, -1 do
+		if not text:find("^[%w_.$:]", at + 1) then
+			ends[#ends + 1] = at
+		end
+	end
+	for from = 1, #text do
+		if from == 1 or not text:find("^[%w_.$:]", from - 1) then
+			for _, to in ipairs(ends) do
+				if to - from + 1 <= #(best or "") then
+					break
+				elseif rows[text:sub(from, to)] then
+					best = text:sub(from, to)
+				end
+			end
+		end
+	end
+	return best, rows[best]
+end
+
 function M.jump(buf, row, col)
 	local target, unlinked = M.target(buf, row, col)
 	if target then

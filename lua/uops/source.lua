@@ -98,6 +98,45 @@ function M.describe(buf, row)
 	return lines
 end
 
+--- The rows from `first` to `last` where the source line changes: `[row] = { place, text }`, no `place` where there is
+--- none. The assembly can name any file, so text is read only inside the project that `anchor` belongs to.
+function M.origins(buf, first, last, anchor)
+	local root = anchor ~= "" and vim.fs.root(anchor, { { "Cargo.toml", ".git" } })
+	root = root and vim.uv.fs_realpath(root)
+	-- A home directory under version control is not a project: its private keys would be inside.
+	local home = vim.uv.os_homedir()
+	if root and vim.fs.relpath(root, vim.uv.fs_realpath(home) or home) then
+		root = nil
+	end
+	local texts = {}
+	local function text(at)
+		if not texts[at.path] then
+			local real = root and vim.uv.fs_realpath(at.path)
+			local inside = real and vim.fs.relpath(root, real) and vim.uv.fs_stat(real).type == "file"
+			local file = inside and io.open(real)
+			texts[at.path] = file and vim.split(file:read("*a"), "\n", { plain = true }) or {}
+			if file then
+				file:close()
+			end
+		end
+		local line = texts[at.path][at.lnum]
+		return line and vim.trim((line:gsub("%c", " ")))
+	end
+	local origins, at, shown = {}, M.locate(buf, first), nil
+	for i, line in ipairs(vim.api.nvim_buf_get_lines(buf, first - 1, last, false)) do
+		local row = first + i - 1
+		if line:find("^%s*%.loc%s") or line:find("^%s*%.cfi_endproc") then
+			at = M.locate(buf, row)
+		elseif asm.parse(line) then
+			local place = at and ("%s:%d"):format(vim.fn.fnamemodify(at.path, ":~:."):gsub("%c", " "), at.lnum) or nil
+			if place ~= shown then
+				origins[row], shown = { place = place, text = at and text(at) }, place
+			end
+		end
+	end
+	return origins
+end
+
 function M.jump(buf, row)
 	local at = M.locate(buf, row)
 	if not at then

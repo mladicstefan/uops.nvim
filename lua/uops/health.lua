@@ -53,6 +53,16 @@ function M.check()
 		health.warn("llvm-objdump not found: `:Uops asm` cannot open compiled files", "Install LLVM")
 	end
 
+	health.start("uops: send to AI")
+	local command = require("uops").ai_command()
+	if not command then
+		health.info("`ai_command` is false: `:Uops ai` copies the prompt to the clipboard")
+	elseif vim.fn.executable(command[1]) == 1 then
+		health.ok(command[1] .. " found")
+	else
+		health.warn(command[1] .. " not found: `:Uops ai` cannot send anything", "Set `ai_command` in setup()")
+	end
+
 	health.start("uops: definitions")
 	if vim.fn.executable("asm-lsp") == 0 then
 		return health.warn(

@@ -1516,6 +1516,7 @@ local function landed(label, path, lnum)
 	local level = tree.at(0, row) and 1 or 0
 	check(label .. " opens the function", vim.fn.foldlevel(row) .. " " .. vim.fn.foldclosed(row), level .. " -1")
 	check(label .. " filetype", vim.bo.filetype, "asm")
+	check(label .. " remembers the source file", vim.b.uops_source, path)
 	check(label .. " has no debug sections", vim.fn.search([[\.section\s\+"\?\.debug_]], "nw"), 0)
 end
 
@@ -2121,6 +2122,471 @@ for typed_line, want in pairs({
 }) do
 	check("complete " .. typed_line, table.concat(vim.fn.getcompletion(typed_line, "cmdline"), " "), want)
 end
+
+local ai = require("uops.ai")
+local measured = setmetatable({}, {
+	__index = function(_, row)
+		return row == forms.match(index, asm.parse("\tcqto"), function() end).row and "|||||" or "3|0.50|0.25|1|2|1*p06"
+	end,
+})
+data.get = function(name, _, cb)
+	cb(name == "instructions.csv" and index or measured)
+end
+
+local function replies()
+	return vim.tbl_filter(function(win)
+		return vim.bo[vim.api.nvim_win_get_buf(win)].filetype == "markdown"
+	end, vim.api.nvim_list_wins())
+end
+local function reply()
+	local win = replies()[1]
+	return win and table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(win), 0, -1, false), "\n") or ""
+end
+-- Runs the command and returns the reply once it contains `want`, or what there is after 10 seconds.
+local function ask(line, want)
+	warned = {}
+	vim.cmd(line)
+	vim.wait(10000, function()
+		return reply():find(want or "## Definitions.*\n$") ~= nil
+	end, 5)
+	return reply()
+end
+local function has(label, text, part, want)
+	local found = text:find(part, 1, true) ~= nil
+	check("ai " .. label, found == (want ~= false) or ("%s in\n%s"):format(vim.inspect(part), text), true)
+end
+local function open_asm(path)
+	vim.cmd("silent only | hide edit " .. vim.fn.fnameescape(path))
+	vim.bo.filetype = "asm"
+	vim.wait(1000, function()
+		return vim.b.uops_inline ~= nil
+	end)
+	vim.cmd("normal! zR")
+end
+local function use(command)
+	uops.setup({ ai_command = command })
+end
+local function shell(code)
+	use({ "/bin/sh", "-c", code })
+end
+
+write("proj/.git/HEAD", "")
+write("proj/a.rs", "fn main() {\n\tlet secret_sauce = 1;\n}")
+write("proj2/b.rs", "outside_text")
+vim.uv.fs_symlink("/etc/passwd", vim.fs.joinpath(tmp, "proj/link.rs"))
+local passwd = vim.fn.readfile("/etc/passwd")[1]
+local att_file = write(
+	"proj/target/a.s",
+	([[
+	.file	1 "TMP/proj" "a.rs"
+	.file	2 "/etc/passwd"
+	.file	3 "TMP/proj/link.rs"
+	.file	4 "TMP/proj" "../proj2/b.rs"
+	.file	5 "TMP/proj/x\012y.rs"
+helper:
+	retq
+main:
+	.loc	1 2 5 prologue_end
+	.cfi_startproc
+	movq	%rdi, %rax
+	.loc	1 2 9
+	movq	%rsi, %rcx                      # movl %eax, %eax
+	.loc	2 1 1
+	movzbl	(%rdi), %edx
+	.loc	3 1 1
+	cqto
+	.loc	4 1 1
+	callq	helper
+	.loc	5 1 1
+	callq	*memcpy@GOTPCREL(%rip)
+	.loc	1 0 0
+	bogusq	%rax
+	jne	.LBB1_9
+.LBB1_2:
+	jmp	malloc@PLT
+	jmp	1f
+.LBB1_9:
+	callq	*%rax
+	.cfi_endproc
+data:
+	.long	1]]):gsub("TMP", tmp)
+)
+
+use({ "cat" })
+open_asm(att_file)
+local asm_win = vim.api.nvim_get_current_win()
+local text = ask("8,27Uops ai")
+check("ai keeps the cursor in the assembly", vim.api.nvim_get_current_win(), asm_win)
+check("ai opens one window beside it", vim.fn.winnr("l"), 2)
+check("ai shows the start of the reply", vim.api.nvim_win_get_cursor(replies()[1])[1], 1)
+check("ai starts with the instruction", vim.split(text, "\n")[1], "Explain the following assembly snippet to the user.")
+local headings = {}
+for heading in text:gmatch("\n## (%u[%l ]+)") do
+	headings[#headings + 1] = heading
+end
+check(
+	"ai sections",
+	table.concat(headings, ", "),
+	"Rules, Reference system, Syntax, Snippet, Instructions used, Definitions, References"
+)
+has("microarchitecture", text, "uops.info measurements for ZEN4.")
+has("AT&T", text, "AT&T syntax: source first, destination last.")
+has("line numbers", text, "\n11: \tmovq\t%rdi, %rax\n")
+local top = ask("1,12Uops ai")
+for _, directive in ipairs({ ".cfi_", ".loc", ".file" }) do
+	has("drops " .. directive, top, directive, false)
+end
+has("source line once per run", text, "a.rs:2: let secret_sauce = 1;\n11: \tmovq\t%rdi, %rax\n13: \tmovq\t%rsi")
+has("names /etc/passwd", text, "# /etc/passwd:1\n15:")
+has("no text from /etc/passwd or a link to it", text, passwd, false)
+has("no text from a sibling directory", text, "outside_text", false)
+has("a file name stays on its line", text, "x y.rs:1\n21:")
+has("end of the mapping", text, "# no source line\n23: \tbogusq")
+has(
+	"form",
+	text,
+	"`movq` → `MOV_89 (R64, R64)` BASE\n`movq` is `mov` with the AT&T size suffix `q`: 64-bit operands.\n"
+)
+has("measurement", text, "\nZEN4: latency 3, throughput 0.25, uops 1/2, ports 1*p06\n")
+check("ai form once", select(2, text:gsub("MOV_89", "")), 1)
+has("note", text, "`movzbl` is `movzx` from 8-bit to 32-bit in AT&T spelling.")
+has("no measurement", text, "`cqto` is another name for `cqo`.\nZEN4: no uops.info measurement\n")
+has("no form", text, "`bogusq`: no uops.info form matches, no uops.info measurement\n")
+has("no language server", text, "No language server is attached: definitions not available.")
+check(
+	"ai references",
+	text:match("snippet names%.\n\n(.*)\n\n?$"),
+	table.concat({
+		"- `helper`: line 6, outside the snippet",
+		"- `memcpy`: not defined in this file",
+		"- `.LBB1_9`: line 28, outside the snippet",
+		"- `malloc`: not defined in this file",
+	}, "\n")
+)
+
+open_asm(
+	write("proj/ended.s", ('\t.file 1 "%s/proj" "a.rs"\n\t.loc 1 2 1\n\tnop\n\t.cfi_endproc\ng:\n\tnop'):format(tmp))
+)
+has("mapping ends with the function", ask("%Uops ai"), "secret_sauce = 1;\n3: \tnop\n5: g:\n# no source line\n6: \tnop")
+open_asm(att_file)
+
+local home = vim.env.HOME
+vim.env.HOME = vim.fs.joinpath(tmp, "proj")
+has("no text from a home directory under git", ask("8,26Uops ai"), "secret_sauce", false)
+vim.env.HOME = "/missing"
+has("home directory that does not exist", ask("8,26Uops ai"), "secret_sauce")
+vim.env.HOME = home
+
+vim.api.nvim_win_set_cursor(0, { 13, 0 })
+local reply_win = replies()[1]
+text = ask("Uops ai Find the slow part")
+check("ai typed instruction", vim.split(text, "\n")[1], "Find the slow part")
+has("function under the cursor", text, "Lines 8 to 30,")
+has("label in the snippet", text, "`.LBB1_9`: line 28, inside the snippet")
+check("ai reuses the window", vim.inspect(replies()), vim.inspect({ reply_win }))
+vim.cmd("normal! zM")
+vim.api.nvim_win_set_cursor(0, { 8, 0 })
+check("ai fold is closed", vim.fn.foldclosed("."), 8)
+has("closed fold", ask("Uops ai"), "Lines 8 to 30,")
+vim.cmd("normal! zR")
+
+local sent = 0
+local send = ai.send
+ai.send = function(...)
+	sent = sent + 1
+	return send(...)
+end
+vim.cmd("silent only")
+vim.api.nvim_win_set_cursor(0, { 2, 0 })
+warned = {}
+vim.cmd("Uops ai")
+check("ai outside a function", table.concat(warned), "uops: the cursor is not in a function, select the lines to send")
+vim.cmd("hide edit " .. loose)
+warned = {}
+vim.cmd("%Uops ai")
+check("ai outside assembly", table.concat(warned), "uops: this is not an assembly buffer")
+check("ai then sends nothing", sent .. " " .. #replies(), "0 0")
+
+vim.cmd("hide buffer " .. vim.fn.bufnr(att_file))
+check("ai completion", table.concat(vim.fn.getcompletion("Uops ai ", "cmdline")), "")
+uops.setup({ ai_keymap = "gA", ai_prompt = "Short." })
+vim.bo.filetype = "asm"
+vim.wait(1000, function()
+	return vim.fn.maparg("gA", "x") ~= ""
+end)
+vim.api.nvim_win_set_cursor(0, { 11, 0 })
+vim.api.nvim_feedkeys("VjjgA", "mx", false)
+vim.wait(10000, function()
+	return reply():find("## Definitions") ~= nil
+end, 5)
+has("visual keymap", reply(), "Short.\n\n## Rules")
+has("visual keymap sends the selection", reply(), "Lines 11 to 13,")
+vim.api.nvim_feedkeys("gA", "mx", false)
+vim.wait(10000, function()
+	return reply():find("Lines 8 to 30,", 1, true) ~= nil
+end, 5)
+has("normal keymap", reply(), "Lines 8 to 30,")
+
+-- A file `:Uops asm` wrote is outside the project; the source file it was built from tells the project.
+local cached = write("cache/a.s", table.concat(vim.fn.readfile(att_file), "\n"))
+open_asm(cached)
+has("no project", ask("8,13Uops ai"), "secret_sauce", false)
+vim.b.uops_source = vim.fs.joinpath(tmp, "proj/a.rs")
+has("project of the built file", ask("8,13Uops ai"), "secret_sauce")
+
+local intel_file = write("intel.s", table.concat(vim.api.nvim_buf_get_lines(intel, 0, -1, false), "\n"))
+open_asm(intel_file)
+has("Intel", ask("%Uops ai"), "Intel syntax: destination first, source last.")
+has("no syntax to see", ask("6Uops ai"), "No operand shows whether this is AT&T or Intel syntax.")
+open_asm(write("arm.s", table.concat(vim.api.nvim_buf_get_lines(aarch64, 0, -1, false), "\n") .. "\n\tbl\tmemcpy"))
+text = ask("%Uops ai")
+has("AArch64", text, "The code is AArch64. uops.info has no ARM measurements, so there are no timings.")
+has("AArch64 order", text, "AArch64 syntax: destination first")
+has("AArch64 without timings", text, "## Instructions used", false)
+has("AArch64 without latencies", text, "latency", false)
+has("AArch64 source", text, "// /rust/deps/hashbrown-0.16.1/src/raw/mod.rs:2794\n")
+has("AArch64 call", text, "- `memcpy`: not defined in this file")
+local detect = cpu.detect
+cpu.detect = function()
+	return { name = "Old CPU" }
+end
+uops.setup({ uarch = false })
+open_asm(intel_file)
+has("unknown CPU", ask("%Uops ai"), "The CPU (Old CPU) is not one uops.info has measured, so there are no timings.")
+cpu.detect = detect
+uops.setup({ uarch = "ZEN4" })
+
+local stub = data.get
+local arrive
+data.get = function(name, parse, cb)
+	arrive = function()
+		stub(name, parse, cb)
+	end
+	return name == "instructions.csv" and arrive() or nil
+end
+uops.setup({})
+ask("%Uops ai", "collecting")
+vim.wait(100)
+check("ai waits for the tables", reply(), "uops: collecting the context…")
+arrive()
+vim.wait(5000, function()
+	return reply():find("ZEN4: latency 3", 1, true) ~= nil
+end, 5)
+has("then has the timings", reply(), "ZEN4: latency 3")
+data.get = function(_, _, cb)
+	cb(nil, "no network\n")
+end
+uops.setup({})
+sent = 0
+check("ai without the tables", ask("%Uops ai", "unavailable"), "uops: nothing sent, uops.info unavailable: no network")
+check("ai without the tables sends nothing", sent, 0)
+data.get = stub
+uops.setup({})
+
+-- A language server that describes every mnemonic but one, `addl` and `addq` alike.
+local defined = write("lsp.s", "f:\n\taddl\t%eax, %ecx\n\taddq\t%rax, %rcx\n\tnop\n\taddq\t%rax, %rcx\n\tretq")
+open_asm(defined)
+local asked = {}
+vim.lsp.start({
+	name = "fake",
+	cmd = function()
+		return {
+			request = function(method, params, cb)
+				if method == "initialize" then
+					cb(nil, { capabilities = { hoverProvider = true } })
+				elseif method == "textDocument/hover" then
+					local word =
+						vim.fn.getline(params.position.line + 1):sub(params.position.character + 1):match("^%a+")
+					asked[#asked + 1] = word
+					if word ~= "nop" then
+						cb(nil, {
+							contents = (word:gsub("^add.", "add"))
+								.. " [x86-64]\nWhat it does\n\n\n## Forms\n\nlong list",
+						})
+					end
+				end
+				return true, #asked + 1
+			end,
+			notify = function() end,
+			is_closing = function() end,
+			terminate = function() end,
+		}
+	end,
+})
+vim.wait(1000, function()
+	return #vim.lsp.get_clients({ bufnr = 0, method = "textDocument/hover" }) > 0
+end)
+local started = vim.uv.hrtime()
+text = ask("%Uops ai")
+local took = (vim.uv.hrtime() - started) / 1e9
+check("ai waits three seconds for definitions", took > 2.9 and took < 4, true)
+check("ai asks once per mnemonic", table.concat(asked, " "), "addl addq nop retq")
+has(
+	"shared definition",
+	text,
+	"\n`addl`, `addq`\n`````\nadd [x86-64]\nWhat it does\n\n\n## Forms\n\nlong list\n`````\n"
+)
+has("missing definition", text, "\n`nop`: definition not available\n")
+vim.api.nvim_buf_set_lines(0, 0, -1, false, { "\tadd\tx0, x1, x0", "\tret" })
+has("x86 definition of an AArch64 instruction", ask("%Uops ai"), "`add`: definition not available")
+vim.bo.modified = false
+vim.lsp.get_clients({ bufnr = 0 })[1]:stop(true)
+
+local facts = {
+	instruction = "Go.",
+	archs = { "ZEN4" },
+	origins = {},
+	forms = {},
+	references = {},
+	definitions = { { mnemonic = "add", text = "add\nWhat it does\n\n" .. ("long "):rep(100) } },
+}
+local whole = ai.prompt({ "\tnop" }, 1, facts, 1e5)
+has("definition", whole, "long long")
+check("ai at the limit", ai.prompt({ "\tnop" }, 1, facts, #whole), whole)
+local short = ai.prompt({ "\tnop" }, 1, facts, #whole - 1)
+has("shortened definition", short, "`````\nadd\nWhat it does\n`````")
+check("ai above the limit", vim.inspect({ ai.prompt({ "\tnop" }, 1, facts, #short - 1) }), vim.inspect({ nil, #short }))
+
+open_asm(att_file)
+text = ask("11,13Uops ai")
+use({ "/bin/sh", "-c", 'cat; printf %s "$1"', "sh", "<{prompt}>" })
+check("ai prompt as an argument, nothing on stdin", ask("11,13Uops ai", ">$"), "<" .. text .. ">")
+local limit, argument_limit = ai.limit, ai.argument_limit
+ai.argument_limit = 500
+has(
+	"argument limit",
+	ask("11,13Uops ai", "limit"),
+	"bytes, the limit is 500: without `{prompt}` it goes to standard input"
+)
+use({ "cat" })
+ai.limit = 1000
+check(
+	"ai limit",
+	(ask("11,13Uops ai", "limit"):gsub("%d+", "N", 1)),
+	"uops: the prompt is N bytes, the limit is 1000: select fewer lines"
+)
+ai.limit = 20
+vim.cmd("silent only")
+for _, range in ipairs({ "11,13", "%" }) do
+	warned = {}
+	vim.cmd(range .. "Uops ai")
+	has("selection limit " .. range, table.concat(warned), "bytes, the limit is 20: select fewer lines")
+end
+check("ai opens nothing for it", #replies(), 0)
+ai.limit, ai.argument_limit = limit, argument_limit
+
+local clipboard
+vim.g.clipboard = {
+	name = "fake",
+	copy = {
+		["+"] = function(copied)
+			clipboard = table.concat(copied, "\n")
+		end,
+		["*"] = function() end,
+	},
+	paste = {
+		["+"] = function() end,
+		["*"] = function() end,
+	},
+}
+vim.g.loaded_clipboard_provider = nil
+vim.cmd("runtime autoload/provider/clipboard.vim")
+use(false)
+warned = {}
+vim.cmd("11,13Uops ai")
+vim.wait(1000, function()
+	return #warned > 0
+end)
+check("ai clipboard", clipboard, text)
+check(
+	"ai clipboard message",
+	table.concat(warned),
+	("uops: copied the prompt to the clipboard (%d bytes)"):format(#text)
+)
+check("ai clipboard opens nothing", #replies(), 0)
+local features = vim.fn.has
+vim.fn.has = function(feature)
+	return feature ~= "clipboard" and features(feature) or 0
+end
+warned, clipboard = {}, nil
+vim.cmd("11,13Uops ai")
+vim.wait(1000, function()
+	return #warned > 0
+end)
+vim.fn.has = features
+check("ai without a clipboard", table.concat(warned), "uops: Neovim has no clipboard provider, see :help clipboard")
+check("ai without a clipboard copies nothing", clipboard, nil)
+
+local gate_file, pid_file = vim.fs.joinpath(tmp, "gate"), vim.fs.joinpath(tmp, "pid")
+local function alive()
+	return vim.uv.kill(tonumber(vim.fn.readfile(pid_file)[1]), 0) == 0
+end
+local function dies(within)
+	return vim.wait(within or 1500, function()
+		return not alive()
+	end, 5)
+end
+shell(('printf "caf\\303"; while [ ! -e "%s" ]; do :; done; printf "\\251\\nend"'):format(gate_file))
+ask("11Uops ai", "caf")
+check("ai streams", reply():sub(1, 3), "caf")
+write("gate", "")
+check("ai joins the pieces", ask("echo", "end"), "café\nend")
+vim.fs.rm(gate_file)
+
+shell("echo partial; echo 'no\n credits' >&2; exit 3")
+check(
+	"ai failure",
+	ask("11Uops ai", "uops:.*credits"),
+	"partial\n\n\nuops: `/bin/sh` failed with exit code 3: no credits"
+)
+shell("kill -9 $$")
+check("ai signal", ask("11Uops ai", "signal"), "uops: `/bin/sh` was stopped by signal 9")
+shell("exit 0")
+check("ai empty reply", ask("11Uops ai", "nothing"), "uops: `/bin/sh` printed nothing")
+use({ "/missing/tool" })
+check(
+	"ai spawn failure",
+	ask("11Uops ai", "ENOENT"):match("^uops: `/missing/tool` did not start: ENOENT[^\n]*$") ~= nil,
+	true
+)
+
+-- The child ignores the first signal and is not the process that was started.
+ai.timeout = 300
+shell(("trap '' TERM; sleep 30 & echo $! > '%s'; echo partial; echo why >&2; wait"):format(pid_file))
+check("ai timeout", ask("11Uops ai", "seconds"), "partial\n\n\nuops: `/bin/sh` did not finish within 0.3 seconds: why")
+check("ai timeout kills the children", dies(5000), true)
+ai.timeout = 120000
+shell(("sleep 30 & echo $! > '%s'; echo partial; wait"):format(pid_file))
+ask("11Uops ai", "partial")
+check("ai is running", alive(), true)
+use({ "cat" })
+ask("11Uops ai")
+check("a new ai request stops the last one", dies(), true)
+shell(("sleep 30 & echo $! > '%s'; echo partial; wait"):format(pid_file))
+ask("11Uops ai", "partial")
+vim.api.nvim_win_close(replies()[1], true)
+check("closing the ai window stops the command", dies(), true)
+
+warned = {}
+local reported = {}
+for _, kind in ipairs({ "start", "ok", "warn", "info", "error" }) do
+	vim.health[kind] = function(message)
+		reported[#reported + 1] = kind .. " " .. message
+	end
+end
+for command_name, want in pairs({
+	cat = "ok cat found",
+	["/missing/tool"] = "warn /missing/tool not found: `:Uops ai` cannot send anything",
+}) do
+	use({ command_name })
+	reported = {}
+	require("uops.health").check()
+	has("health " .. command_name, table.concat(reported, "\n"), want)
+end
+use(false)
+require("uops.health").check()
+has("health clipboard", table.concat(reported, "\n"), "info `ai_command` is false")
+
 vim.fs.rm(tmp, { recursive = true })
 
 print(("%d/%d passed, %d skipped"):format(total - failed, total, skipped))

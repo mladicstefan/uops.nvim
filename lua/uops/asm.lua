@@ -181,7 +181,7 @@ function M.parse(line)
 	if ops[1] and ops[1].mask then
 		table.insert(ops, 2, { kind = "reg", name = "k", class = "K" })
 	end
-	return { mnemonic = mnemonic, ops = ops, prefix = prefix, zero = zero }
+	return { mnemonic = mnemonic, ops = ops, prefix = prefix, zero = zero, att = syntax == att }
 end
 
 return M
