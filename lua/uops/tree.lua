@@ -116,7 +116,17 @@ function M.text()
 	if not fold then
 		return vim.fn.foldtext()
 	elseif fold.name then
-		return ("%s  %s insn%s"):format(fold.name, commas(fold.count), fold.count == 1 and "" or "s")
+		local name, count = fold.name, ("  %s insn%s"):format(commas(fold.count), fold.count == 1 and "" or "s")
+		local room = vim.api.nvim_win_get_width(0)
+			- vim.fn.getwininfo(vim.api.nvim_get_current_win())[1].textoff
+			- #count
+		if vim.fn.strdisplaywidth(name) > room then
+			-- shortcut: counts characters, not cells; double-width names need more once someone has them.
+			local half = math.max(room - 1, 2) / 2
+			local tail = vim.fn.strcharlen(name) - math.floor(half)
+			name = vim.fn.strcharpart(name, 0, math.ceil(half)) .. "…" .. vim.fn.strcharpart(name, tail)
+		end
+		return name .. count
 	end
 	return ("data and debug  %s lines"):format(commas(vim.v.foldend - first + 1))
 end
