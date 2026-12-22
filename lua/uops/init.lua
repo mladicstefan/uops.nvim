@@ -283,9 +283,11 @@ local function map(buf, key, action, desc)
 	end
 end
 
-local function fold(buf)
+local function fold(buf, force)
 	if config.tree and vim.tbl_contains(config.filetypes, vim.bo[buf].filetype) then
-		vim.iter(vim.fn.win_findbuf(buf)):each(tree.apply)
+		for _, win in ipairs(vim.fn.win_findbuf(buf)) do
+			tree.apply(win, force)
+		end
 	end
 end
 
@@ -311,6 +313,7 @@ function M.setup(opts)
 	vim.api.nvim_set_hl(0, "UopsInline", { default = true, link = "Comment" })
 	vim.api.nvim_set_decoration_provider(ns, {
 		on_win = function(_, _, buf)
+			tree.watch(buf)
 			return ready ~= nil and M.timed(buf)
 		end,
 		on_line = function(_, _, buf, row)
@@ -332,11 +335,17 @@ function M.setup(opts)
 			end)
 		end,
 	})
-	-- BufWinEnter folds a file before it is first drawn; the others rebuild the folds after the text changed.
-	vim.api.nvim_create_autocmd({ "BufWinEnter", "TextChanged", "InsertLeave" }, {
+	-- BufWinEnter folds a file before it is first drawn. A session then replaces the folds with the ones it saved.
+	vim.api.nvim_create_autocmd({ "BufWinEnter", "SessionLoadPost" }, {
 		group = "uops",
 		callback = function(ev)
-			fold(ev.buf)
+			fold(ev.buf, ev.event == "SessionLoadPost")
+		end,
+	})
+	vim.api.nvim_create_autocmd({ "BufDelete", "BufWipeout" }, {
+		group = "uops",
+		callback = function(ev)
+			tree.forget(ev.buf)
 		end,
 	})
 	local commands = {

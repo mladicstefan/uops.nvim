@@ -197,8 +197,8 @@ your own fold settings then apply.
 
 These are ordinary Neovim folds. A function's fold holds everything from its label to the next
 function, and opening it shows all of it. Whatever is not code, such as constants, exception tables
-and debug info, is folded into the `data and debug` lines between and after the functions. The
-lines before the first function stay visible.
+and debug info, is folded into the `data and debug` lines around the functions. The lines before
+the first fold stay visible.
 
 | Key | Action |
 |-----|--------|
@@ -208,8 +208,20 @@ lines before the first function stay visible.
 
 `/name` finds a function and opens it. `:Uops definition` opens the function it jumps to. A
 function stays open until you close it, also when you visit another file in the same window and
-come back. Editing the text updates the folds and keeps the open ones open; reloading the file
-with `:edit` closes them again.
+come back, and when you recompile and reload the file: open functions are remembered by name.
+
+Editing does not wait for the folds. They are rebuilt once, a moment after the last change.
+
+Limits:
+
+- A rebuild removes folds you made with `zf` and brings back the ones you deleted with `zE`.
+- A window where you set your own `'foldmethod'` or `'foldtext'` after the file opened is left
+  alone, but a `'foldmethod'` set by an `ftplugin` is overridden.
+- `:diffoff!` turns folding off and drops the folds. `zi` and the next change bring them back.
+- Only names that start with `.L` count as local labels (in NASM, names that start with a dot).
+  Others, such as `LBB0_4:` on macOS or `loop:` in hand-written code, each start their own fold.
+- The instruction count misses inline assembly written in column one, `{vex}`-prefixed lines and an
+  instruction on the same line as its label.
 
 ## Labels
 

@@ -5,8 +5,8 @@ local cache = {}
 function M.name(line)
 	local first = line:byte(1)
 	-- A label starts in column one; skipping indented lines keeps the scan fast on very large files.
-	-- Clang writes block names such as `# %bb.0:` as comments in column one, so those are skipped too.
-	if first and first ~= 9 and first ~= 32 and first ~= 35 then
+	-- Comments are skipped too: Clang writes block names such as `# %bb.0:` and `// %bb.0:` in column one.
+	if first and first ~= 9 and first ~= 32 and first ~= 35 and first ~= 59 then
 		local text = line:find("//", 1, true) and line:gsub("%s*//.*$", "") or line
 		return text:gsub("%s+[#;].*$", ""):match("^(%S.-):%s*$") or line:match("^([%w_.$@]+):")
 	end
