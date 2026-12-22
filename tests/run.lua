@@ -1415,14 +1415,76 @@ for _, case in ipairs({
 		cargo .. "--lib " .. cargo_flags .. " -C target-cpu=native",
 		vim.fs.joinpath(tmp, "crate"),
 	},
-	{ loose, "--test", "rustc -O -C debuginfo=line-tables-only --emit asm -o o.s --test " .. loose },
-	{ c, "-m32 -DN=1", "cc -O2 -g1 -S -o o.s -m32 -DN=1 " .. c },
+	{
+		loose,
+		"--test",
+		"rustc -O -C debuginfo=line-tables-only --emit asm --emit dep-info=o.s.d -o o.s --test " .. loose,
+	},
+	{ c, "-m32 -DN=1", "cc -O2 -g1 -S -o o.s -MMD -MF o.s.d -m32 -DN=1 " .. c },
 	{ "/a/b.cpp", "", false },
 	{ "", "", false },
 }) do
 	local cmd, cwd = build.command(case[1], vim.split(case[2], " ", { trimempty = true }), "o.s")
 	check("command " .. case[1] .. " " .. case[2], cmd and table.concat(cmd, " ") or false, case[3])
 	check("cwd " .. case[1] .. " " .. case[2], cwd, case[4])
+end
+
+do
+	local manifest = vim.uv.fs_realpath(vim.fs.joinpath(tmp, "crate/Cargo.toml"))
+	local function package(targets)
+		for i, target in ipairs(targets) do
+			local kind, name, src = unpack(vim.split(target, " "))
+			targets[i] = { kind = { kind }, name = name, src_path = "/p/" .. src }
+		end
+		return {
+			packages = {
+				{ manifest_path = "/other/Cargo.toml", targets = {} },
+				{ manifest_path = manifest, targets = targets },
+			},
+		}
+	end
+	local function target(file, targets, from)
+		return table.concat(build.target("/p/" .. file, package(targets), from or manifest), " ")
+	end
+	check(
+		"the other targets",
+		table.concat(
+			select(2, build.target("/p/src/lib.rs", package({ "lib m src/lib.rs", "bin a src/main.rs" }), manifest)),
+			","
+		),
+		"--bin a"
+	)
+	local asp = {
+		"lib asp src/lib.rs",
+		"bin asp04 src/bin/asp04.rs",
+		"bin tool src/bin/tool/main.rs",
+		"example demo examples/demo.rs",
+		"test it tests/it.rs",
+		"bench b benches/b.rs",
+		"custom-build build-script-build build.rs",
+	}
+	for file, want in pairs({
+		["src/bin/asp04.rs"] = "--bin asp04",
+		["src/bin/tool/parse.rs"] = "--bin tool",
+		["src/lib.rs"] = "--lib",
+		["src/linkedlist.rs"] = "--lib",
+		["examples/demo.rs"] = "--example demo",
+		["tests/it.rs"] = "--test it",
+		["benches/b.rs"] = "--bench b",
+		["build.rs"] = "",
+	}) do
+		check("target of " .. file, target(file, vim.deepcopy(asp)), want)
+	end
+	check("target in another package", target("src/lib.rs", vim.deepcopy(asp), "/elsewhere/Cargo.toml"), "")
+	check("one target needs no word", target("src/main.rs", { "bin a src/main.rs" }), "")
+	check(
+		"a proc macro is the library",
+		target("src/x.rs", { "proc-macro m src/lib.rs", "bin m src/main.rs" }),
+		"--lib"
+	)
+	check("main.rs beside lib.rs", target("src/main.rs", { "lib m src/lib.rs", "bin m src/main.rs" }), "--bin m")
+	local bins = { "bin a src/bin/a.rs", "bin b src/bin/b.rs" }
+	check("a module two binaries share", target("src/bin/util.rs", bins), "")
 end
 
 check(
@@ -1499,7 +1561,11 @@ end
 
 local building = "uops: building…"
 vim.cmd("filetype on")
-local function assemble(path, lnum, args)
+-- `cached`: keep the records that let an unchanged build open at once. Most tests swap the tools, not the source.
+local function assemble(path, lnum, args, cached)
+	for _, record in ipairs(cached and {} or vim.fn.glob(build.dir .. "/*.from", true, true)) do
+		vim.fs.rm(record)
+	end
 	vim.cmd("silent only | hide edit " .. vim.fn.fnameescape(path))
 	vim.api.nvim_win_set_cursor(0, { lnum, 0 })
 	warned = {}
@@ -1508,6 +1574,17 @@ local function assemble(path, lnum, args)
 		return vim.startswith(vim.api.nvim_buf_get_name(0), build.dir) or (warned[#warned] or building) ~= building
 	end, 5)
 	return table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n"), vim.api.nvim_buf_get_name(0)
+end
+-- How many compilers `action` starts.
+local function compilers(action)
+	local count, run = 0, vim.system
+	vim.system = function(cmd, ...)
+		count = count + ((cmd[1] == "rustc" or cmd[1] == "cc") and 1 or 0)
+		return run(cmd, ...)
+	end
+	action()
+	vim.system = run
+	return count
 end
 local function landed(label, path, lnum)
 	local row = vim.fn.line(".")
@@ -1581,6 +1658,16 @@ if vim.fn.executable("cc") == 0 then
 else
 	assemble(c, 4)
 	landed("cc", c, 4)
+	write("k.h", "#define K 3")
+	local user = write("uses k.c", '#include "k.h"\nint f(int a) {\n\treturn a * K;\n}')
+	local three, same = assemble(user, 3)
+	check("an unchanged C file is not compiled", compilers(function()
+		same = assemble(user, 3, nil, true)
+	end) .. tostring(same == three), "0true")
+	write("k.h", "#define K 5")
+	check("a changed header is compiled", compilers(function()
+		same = assemble(user, 3, nil, true)
+	end) .. tostring(same ~= three), "1true")
 	local odd = write('a b%/jos\\é"/naïve 100%#.c', "int f(int a) {\n\treturn a * 3;\n}")
 	assemble(odd, 2)
 	landed("cc odd path", odd, 2)
@@ -1623,6 +1710,45 @@ else
 	vim.wait(400)
 	assemble(many, 12)
 	check("a line without code opens nothing", opened() .. vim.fn.line("."), "two six1")
+
+	-- A lone file is compiled again only when it, or a file it pulls in, changed.
+	local part = "#[inline(never)]\npub fn triple(n: usize) -> usize {\n    n.wrapping_mul(3)\n}"
+	write("part.rs", part)
+	local whole =
+		write("whole.rs", 'mod part;\nfn main() {\n    println!("{}", part::triple(std::env::args().count()));\n}')
+	local before, again, out = assemble(whole, 3)
+	landed("a file with a module", whole, 3)
+	check(
+		"an unchanged file is not compiled",
+		compilers(function()
+			again, out = assemble(whole, 3, nil, true)
+		end),
+		0
+	)
+	check("an unchanged file opens the same", again == before, true)
+	landed("an unchanged file", whole, 3)
+	write("part.rs", (part:gsub("%(3%)", "(7)")))
+	check("a changed module is compiled", compilers(function()
+		again = assemble(whole, 3, nil, true)
+	end) .. tostring(again ~= before), "1true")
+	vim.fn.writefile({ "# edited" }, out, "a")
+	check("an edited output is made again", compilers(function()
+		before = assemble(whole, 3, nil, true)
+	end) .. tostring(again == before), "1true")
+	uops.setup({ demangle = false })
+	check("another demangle setting is another output", compilers(function()
+		again = select(2, assemble(whole, 3, nil, true))
+	end) .. tostring(again ~= out), "1true")
+	uops.setup({ demangle = true })
+	local limit = demangle.timeout
+	demangle.timeout = 1
+	local mangled = assemble(whole, 3)
+	demangle.timeout = limit
+	check(
+		"names that could not be demangled are tried again",
+		assemble(whole, 3, nil, true) ~= mangled,
+		vim.fn.executable("rustfilt") == 1
+	)
 end
 
 if vim.fn.executable("cargo") == 0 then
@@ -1678,13 +1804,18 @@ else
 	check("the first build again", assemble(crate, 4) == first, true)
 	vim.api.nvim_del_autocmd(reading)
 
-	local spawned, spawn = 0, vim.system
+	local spawned, filtered, spawn = 0, 0, vim.system
 	vim.system = function(cmd, ...)
-		spawned = spawned + (cmd[1] == "cargo" and 1 or 0)
+		spawned = spawned + (cmd[1] == "cargo" and cmd[2] == "rustc" and 1 or 0)
+		filtered = filtered + (cmd[1] == "rustfilt" and 1 or 0)
 		return spawn(cmd, ...)
 	end
 	assemble(crate, 4)
-	check("one cargo run is enough", spawned, 1)
+	check("one compiler run is enough", spawned, 1)
+	check("names are demangled", filtered > 0, vim.fn.executable("rustfilt") == 1)
+	filtered = 0
+	check("an unchanged crate opens the same", assemble(crate, 4, nil, true) == first, true)
+	check("an unchanged crate is not demangled again", spawned .. " " .. filtered, "2 0")
 	local dir = vim.fs.joinpath(tmp, "crate/target")
 	for _, file in
 		ipairs(vim.fs.find(function(name)
@@ -1694,7 +1825,7 @@ else
 		vim.fs.rm(file)
 	end
 	check("cargo's file deleted", assemble(crate, 4) == first, true)
-	check("then the crate is compiled again", spawned, 3)
+	check("then the crate is compiled again", spawned, 4)
 	vim.system = spawn
 
 	profile('lto = "thin"')
@@ -1707,9 +1838,9 @@ else
 
 	local example = write("crate/examples/ex.rs", program)
 	assemble(example, 4)
-	check("wrong target", warned[#warned]:find("needs --bin, --example or --test NAME", 1, true) ~= nil, true)
-	assemble(example, 4, "--example ex")
 	landed("example", example, 4)
+	assemble(example, 4, "--bin uops-test")
+	check("wrong target", warned[#warned]:find("needs --bin, --example or --test NAME", 1, true) ~= nil, true)
 
 	write("crate/src/main.rs", "fn main() {\n    nope();\n}")
 	assemble(crate, 2)
@@ -1717,6 +1848,36 @@ else
 		return item.valid == 1
 	end)
 	check("cargo error", entry and ("%s:%d"):format(vim.api.nvim_buf_get_name(entry.bufnr), entry.lnum), crate .. ":2")
+
+	-- A library with binaries: cargo builds nothing unless told which target, so the file decides.
+	local uses = 'fn main() {\n    let n = std::env::args().count();\n\n    println!("{}", multi::triple(n));\n}'
+	write("multi/Cargo.toml", '[package]\nname = "multi"\nversion = "0.1.0"\nedition = "2021"')
+	local lib = write(
+		"multi/src/lib.rs",
+		"#[inline(never)]\npub fn triple(n: usize) -> usize {\n    n.wrapping_mul(3) ^ 5\n}\n"
+			.. "pub fn twice<T: std::ops::Add<Output = T> + Copy>(n: T) -> T {\n    n + n\n}"
+	)
+	local main = write("multi/src/main.rs", uses)
+	local other = write("multi/src/bin/other.rs", uses)
+	assemble(main, 4)
+	landed("main.rs beside a library", main, 4)
+	assemble(other, 4)
+	landed("src/bin beside a library", other, 4)
+	assemble(lib, 3)
+	landed("the library beside binaries", lib, 3)
+	assemble(lib, 6)
+	check(
+		"generic code names the other targets",
+		warned[#warned],
+		"uops: no instruction maps to line 6 (generic and inlined code is in the target that uses it;"
+			.. " try :Uops asm --bin multi, :Uops asm --bin other)"
+	)
+	assemble(main, 4, "--bin other")
+	check(
+		"a named target is built",
+		warned[#warned]:find("needs --bin, --example or --test NAME", 1, true) ~= nil,
+		true
+	)
 end
 
 if vim.fn.executable("cc") == 0 or vim.fn.executable("llvm-objdump") == 0 then

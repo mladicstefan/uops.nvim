@@ -198,10 +198,15 @@ after it to rustc:
 Without a `Cargo.toml` every word goes straight to `rustc` or `cc`, so leave the `--` out:
 `:Uops asm -C target-cpu=native`.
 
-A package with both a library and a binary fails with "extra arguments to `rustc` can only be
-passed to one target". Name the one you want: `:Uops asm --lib` or `:Uops asm --bin NAME`. A file
-that is not part of the default target needs the same: `--example NAME` or `--test NAME`. Without
-it the default target opens and the message says that no instruction maps to your line.
+In a package with several targets, such as a library and binaries, `:Uops asm` builds the target
+the current file belongs to: `src/bin/server.rs` gives `--bin server`, and a file under
+`examples/`, `tests/` or `benches/` gives that example, test or benchmark. A module that the
+library and a binary could both own, such as `src/util.rs`, goes to the library. To build another
+target, name it: `:Uops asm --lib`, `:Uops asm --bin NAME`, `--example NAME` or `--test NAME`.
+
+Generic and inlined code has no instructions in the library. It is compiled into the target that
+uses it. When the line you are on produced no code, the message names the other targets, and
+`:Uops asm --bin NAME` from the same line then opens the code as that binary uses it.
 
 With link-time optimisation, `lto` in the release profile, or with several codegen units, rustc
 writes several assembly files, and the plugin cannot show them as one. For a crate with
@@ -221,9 +226,12 @@ names that not even hashes tell apart, such as two functions called `g` in two b
 function, stay mangled. Without `rustfilt`, or when it fails, all names stay mangled.
 `:Uops demangle` does the same to a file you built some other way.
 
-`:Uops asm` writes the output to `stdpath("cache")/uops-asm`, one file per source file and
-arguments, and checks it on every run. When nothing changed, cargo skips the build and the file
-opens at once. If you edited the opened assembly without saving, or ran `:Uops demangle` on it,
+`:Uops asm` keeps its output in `stdpath("cache")/uops-asm`, one file per source file, arguments
+and `demangle` setting. A second run without changes opens that file again and does not demangle
+it a second time. For a crate, cargo decides whether anything changed. A file without a
+`Cargo.toml` is compiled again only when it changed, or a file it pulls in with `mod` or
+`#include` did. A new compiler version alone does not rebuild such a file, so save the file to
+build it again. If you edited the opened assembly without saving, or ran `:Uops demangle` on it,
 your version stays and a message says so. `:e!` and another `:Uops asm` bring the build back.
 
 Neovim takes some short `.s` files for VAX assembly and gives them the filetype `vmasm`. The
