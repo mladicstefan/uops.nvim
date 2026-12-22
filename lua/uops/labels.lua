@@ -89,6 +89,10 @@ function M.scan(lines)
 	return rows, repeated
 end
 
+function M.forget(buf)
+	cache[buf] = nil
+end
+
 local function labels(buf)
 	-- Buffer 0 is whichever buffer is current, so it cannot be the key.
 	buf = buf ~= 0 and buf or vim.api.nvim_get_current_buf()
@@ -190,9 +194,30 @@ end
 
 local depths = { ["<"] = 1, ["{"] = 1, [">"] = -1, ["}"] = -1 }
 
--- The labels that `text` names, each `{ name, row, from, to }`. One that starts inside the type arguments or the
--- `{closure#0}` of a longer name is only mentioned there.
-local function mentions(buf, text)
+-- The AArch64 instructions whose last operand is a label.
+local labelled = { b = true, bl = true, cbz = true, cbnz = true, tbz = true, tbnz = true, adr = true, adrp = true }
+
+-- Whether a word is syntax here, although a symbol can have that name: `%eax`, a register of AArch64, or `xword ptr`,
+-- the words that Clang writes and leaves without quotes as the name of a symbol.
+-- shortcut: `eq` and `lsl` in AArch64 operands still count as names, until C code with such functions matters
+local function keyword(buf, line, before, word, after)
+	if word:lower() == "ptr" then
+		return before:lower():find("word $") or before:lower():find("byte $")
+	elseif word:lower() == "xword" then
+		return after:lower():find("^ ptr ")
+	elseif before:find("%%$") then
+		return true
+	elseif before:find(":$") or not (word:find("^[bdhpqsvwxz]%d%d?$") or word == "sp") then
+		return false
+	end
+	-- A directive has no mnemonic, only names.
+	local mnemonic = line:gsub("^[%w_.$]+:", ""):match("^%s*(%l+)")
+	return mnemonic and (after:find("^,") or not labelled[mnemonic]) and arm.detect(buf)
+end
+
+-- The labels that `text`, a part of `line`, names, each `{ name, row, from, to }`. One that starts inside the type
+-- arguments or the `{closure#0}` of a longer name is only mentioned there.
+local function mentions(buf, line, text)
 	local rows, found, starts, ends, depth = labels(buf), {}, {}, {}, 0
 	if M.literal[text:match("^%s*%.(%l+)")] then
 		return found
@@ -227,7 +252,7 @@ local function mentions(buf, text)
 		-- shortcut: 32 places where a name could end; raise it for a return type with more words than that.
 		for i = start[2], math.min(start[2] + 31, #ends) do
 			local name = text:sub(start[1], ends[i])
-			if rows[name] then
+			if rows[name] and not keyword(buf, line, plain:sub(1, start[1] - 1), name, plain:sub(ends[i] + 1)) then
 				found[#found + 1] = { name = name, row = rows[name], from = start[1], to = ends[i] }
 			end
 		end
@@ -370,8 +395,8 @@ local function mnemonics(line)
 		-- A word in column one is a label, not a mnemonic.
 		while from and part.from + from > 2 do
 			found[part.from + from - 1] = true
-			local word, to = part.text:match("^([%w.]+)%s*()", from)
-			from = word and asm.prefixes[word:lower()] ~= nil and to or nil
+			local word, to = part.text:match("^([%w.{}]+)%s*()", from)
+			from = word and asm.prefixed(word:lower()) and to or nil
 		end
 	end
 	return found
@@ -386,7 +411,7 @@ function M.target(buf, row, col)
 	local skipped = mnemonics(line)
 	-- The label under the cursor, otherwise the first one. Names that start there and are longer come later.
 	local best, under = nil, false
-	for _, label in ipairs(mentions(buf, line)) do
+	for _, label in ipairs(mentions(buf, line, line)) do
 		local hit = col >= label.from and col <= label.to
 		local better = not best or (hit and not under) or (hit == under and label.from == best.from)
 		if label.row ~= row and not skipped[label.from] and better then
@@ -425,7 +450,7 @@ function M.reference(buf, row, text)
 	end
 	-- The same one that `target` takes without a cursor on it.
 	local best
-	for _, label in ipairs(mentions(buf, text)) do
+	for _, label in ipairs(mentions(buf, line, text)) do
 		best = (not best or label.from == best.from) and label or best
 	end
 	local name = best and best.name

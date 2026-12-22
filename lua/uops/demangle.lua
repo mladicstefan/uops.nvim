@@ -106,25 +106,38 @@ local function filter(tool, mangled, hashes, cb)
 	end
 end
 
-local depths = { ["<"] = 1, ["{"] = 1, ["("] = 1, [">"] = -1, ["}"] = -1, [")"] = -1 }
+-- The byte that each closing bracket belongs to: `>`, `}` and `)`.
+local opening = { [62] = 60, [125] = 123, [41] = 40 }
+local brackets = { [60] = true, [123] = true, [40] = true }
 
--- Whether a name can be found again inside an operand. The constraint `requires { {a < b} -> C; }` cannot, and ` #` or
--- `//` would start a comment.
-local function usable(name)
-	if name:find(" #", 1, true) or name:find(" ;", 1, true) or name:find("//", 1, true) then
-		return false
-	elseif not (name:find("operator", 1, true) or name:find("requires", 1, true) or name:find("%)[<>]")) then
-		-- Without operators all brackets come in pairs. Counting them takes seconds in a very large file.
-		return true
-	end
-	local depth = 0
-	for char in asm.plain(name):gmatch("[<{(>}),]") do
-		depth = depth + (depths[char] or 0)
-		if depth < 0 or depth == 0 and char == "," then
+-- Whether every bracket has its partner and every comma is inside of a pair.
+local function paired(name)
+	local open, depth = {}, 0
+	for i = 1, #name do
+		local byte = name:byte(i)
+		if brackets[byte] then
+			depth = depth + 1
+			open[depth] = byte
+		elseif opening[byte] then
+			if open[depth] ~= opening[byte] then
+				return false
+			end
+			depth = depth - 1
+		elseif byte == 44 and depth == 0 then
 			return false
 		end
 	end
 	return depth == 0
+end
+
+-- Whether a name can be found again inside an operand. One with an unpaired bracket cannot, as in
+-- `decltype ({parm#1}<{parm#2}) lt<int, int>(int, int)`, and ` #` or `//` would start a comment.
+local function usable(name)
+	if name:find(" #", 1, true) or name:find(" ;", 1, true) or name:find("//", 1, true) then
+		return false
+	end
+	-- `plain` drops the brackets of operators, but takes seconds for all names of a very large file.
+	return paired(name) or paired(asm.plain(name))
 end
 
 -- Adds the new text of each word to `map`. Each tool gets the names that the ones before it did not know or failed on.

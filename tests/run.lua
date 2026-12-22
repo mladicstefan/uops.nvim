@@ -93,6 +93,12 @@ local lines = {
 	["\tleaq\tVec::operator<<(int, char)(%rip), %rax"] = "LEA_R_D32 (R64)",
 	["\tleaq\tf(std::map<int, char>, void (*)(int))::{lambda(int, char)#1}::operator()(int, char) const(%rip), %rax"] = "LEA_R_D32 (R64)",
 	["\tmovl\tf(int, char)::x(%rip), %eax"] = "MOV (R32, M32)",
+	["\timull\ttotal<LinearOperator>(%rip), %eax"] = "IMUL (R32, M32)",
+	["\tmovl\ttotal<Operator>(%rip), %eax"] = "MOV (R32, M32)",
+	["\tmovl\ttotal<my_operator>(%rip), %eax"] = "MOV (R32, M32)",
+	["\tmovl\ttotal<&Foo::operator> >(%rip), %eax"] = "MOV (R32, M32)",
+	["\t{evex} movl\t(%rsi), %eax"] = "MOV (R32, M32)",
+	["\trex.W fs movl\t(%rsi), %eax"] = "MOV (R32, M32)",
 	["\tmovq\t$(anonymous namespace)::f(int, char), %rdi"] = "MOV (R64, I32)",
 	["\txchgq\t(%rsi), %rax"] = "XCHG (M64, R64)",
 	["\txchg\teax, DWORD PTR [rsi]"] = "XCHG (M32, R32)",
@@ -392,6 +398,12 @@ local cases = {
 	{ "\tcall\tbool operator<<foo>(foo, foo)", "bool operator<<foo>(foo, foo):" },
 	{ "\tcall\tbool operator<<(anonymous namespace)::T>(foo)", "bool operator<<(anonymous namespace)::T>(foo):" },
 	{ "\tcall\tVec::operator int&() const", false },
+	-- `operator` is a word of its own, and `Operator` a class.
+	{ "\tleaq\ttotal<LinearOperator>(%rip), %rax", "total<LinearOperator>:" },
+	{ "\tcall\tuse<my_operator>[abi:v2](int)", "use<my_operator>[abi:v2](int):" },
+	{ "\tcall\tbool operator< <int>(int, int)", "bool operator< <int>(int, int):" },
+	{ "\tcall\tFoo::operator<[abi:v2](Foo)", "Foo::operator<[abi:v2](Foo):" },
+	{ "\tcall\t*Foo::operator<@GOTPCREL(%rip)", "Foo::operator<:" },
 	{ "\tjmp\t*foo(,%rax,8)", "foo:" },
 	{ '\t.string\t"foo"', false },
 	{ "\t.set\tB::B(int, char),B::B(long, char)", "B::B(long, char):" },
@@ -429,6 +441,11 @@ vim.list_extend(cxx, {
 	"bool operator<<foo>(foo, foo):",
 	"bool operator<<(anonymous namespace)::T>(foo):",
 	"Vec::operator int&():",
+	"total<LinearOperator>:",
+	"use<my_operator>[abi:v2](int):",
+	"bool operator< <int>(int, int):",
+	"Foo::operator<[abi:v2](Foo):",
+	"Foo::operator<:",
 })
 local cbuf = vim.api.nvim_create_buf(false, true)
 vim.api.nvim_buf_set_lines(cbuf, 0, -1, false, cxx)
@@ -517,6 +534,63 @@ numeral("function called like an instruction with a prefix", {
 	"\tcall\tlock",
 	"counter:",
 }, { [1] = 16, [3] = false, [6] = false, [8] = false, [10] = 11, [12] = 11, [13] = 11, [15] = 14 })
+numeral("function called like a prefix", {
+	"\txacquire lock xadd\t%eax, counter(%rip)",
+	"lock:",
+	"\tLOCK add\tdword ptr [rip + counter], 7",
+	"LOCK:",
+	"\tfs addl\t$1, counter(%rip)",
+	"fs:",
+	"addl:",
+	"\trex.W addl\t$1, counter(%rip)",
+	"rex.W:",
+	"\t{evex} addl\t$1, counter(%rip)",
+	"counter:",
+}, { [1] = 11, [3] = 11, [5] = 11, [8] = 11, [10] = 11 })
+-- Clang puts neither `ptr` nor `xword` in quotes, but `"offset"` and `"dword"`.
+local intel = numeral("symbol called like a word of Intel syntax", {
+	"\tadd\teax, dword ptr [rip + counter]",
+	"\tmov\teax, dword ptr [rip + ptr]",
+	"ptr:",
+	"\tfld\txword ptr [rip + counter]",
+	"\tcmp\tbyte ptr fs:[rax], 1",
+	"xword:",
+	"\tjmp\tptr",
+	"\tmov\tDWORD PTR ptr[rip], eax",
+	"\tcall\txword",
+	"\tcall\tptr f<int>(int)",
+	"counter:",
+	"ptr f<int>(int):",
+	"\tadd\teax, DWORD PTR counter[rip]",
+	"PTR:",
+}, { [13] = 11, [1] = 11, [2] = 3, [4] = 11, [5] = false, [7] = 3, [8] = 3, [9] = 6, [10] = 12 })
+check("reference beside `ptr`", labels.reference(intel, 1, "eax, dword ptr [rip + counter]"), "counter")
+numeral("symbol called like a register", {
+	"\taddl\t%eax, counter(%rip)",
+	"\tmovl\teax(%rip), %ecx",
+	"\tcall\t*%rax",
+	"eax:",
+	"rax:",
+	"rip:",
+	"counter:",
+	"\tmovl\t%eax, x1(%rip)",
+	"x1:",
+}, { [1] = 7, [2] = 4, [3] = false, [8] = 9 })
+numeral("symbol called like a register of AArch64", {
+	"\tstr\tw2, [x9, :lo12:counter]",
+	"\tldr\tw2, [x9, :lo12:w2]",
+	"\tadd\tw8, w8, w2",
+	"\tadrp\tx9, w2",
+	"\tbl\tx9",
+	"\tblr\tx9",
+	"1:\tcbnz\tw2, x9",
+	"\t.xword\tx9",
+	"\tstp\tx29, x30, [sp, #-16]!",
+	"w2:",
+	"x9:",
+	"sp:",
+	"counter:",
+}, { [1] = 13, [2] = 10, [3] = false, [4] = 10, [5] = 11, [6] = false, [7] = 11, [8] = 11, [9] = false })
 numeral("function called like an instruction", {
 	"add:",
 	"\taddl\tfoo(%rip), %eax",
@@ -1730,8 +1804,14 @@ else
 	end
 end
 
-if vim.fn.executable("c++filt") == 0 then
-	skip("c++filt")
+local _, cached = debug.getupvalue(labels.forget, 1)
+check("labels of a buffer", cached[edited] ~= nil, true)
+vim.api.nvim_buf_delete(edited, { force = true })
+check("labels of a wiped buffer", cached[edited], nil)
+
+local gnu, llvm = vim.fn.executable("c++filt") == 1, vim.fn.executable("llvm-cxxfilt") == 1
+if not gnu and not llvm then
+	skip("c++filt and llvm-cxxfilt")
 else
 	local function demangled(old)
 		local new
@@ -1822,12 +1902,21 @@ else
 			{ '"_ZN3BarC2Ev":', '\t.set\t"_ZN3BarC1Ev","_ZN3BarC2Ev"', '\tcall\t"_ZN3BarC1Ev"' },
 			{ '"Bar::Bar()":', '\t.set\t"Bar::Bar()","Bar::Bar()"', '\tcall\t"Bar::Bar()"' },
 		},
+		-- `decltype ({parm#1}<{parm#2}) lt<int, int>(int, int)` has a bracket without a partner.
+		["C++ names with an expression"] = {
+			{ "_Z5totalI14LinearOperatorE:", "_Z2f2IcENSt9enable_ifIXltstT_Li4EEiE4typeES1_:" },
+			{ "total<LinearOperator>:", "_Z2f2IcENSt9enable_ifIXltstT_Li4EEiE4typeES1_:" },
+		},
 		["two C++ names for one address"] = {
 			{ "_ZN3BarC2Ev:", "\t.set\t_ZN3BarC1Ev,_ZN3BarC2Ev", "\tcall\t_ZN3BarC1Ev" },
 			{ "Bar::Bar():", "\t.set\tBar::Bar(),Bar::Bar()", "\tcall\tBar::Bar()" },
 		},
 	}) do
-		check("demangle " .. name, (demangled(case[1])), table.concat(case[2], "\n"))
+		-- The two tools write these differently.
+		local want = table.concat(case[2], "\n")
+		want = gnu and want
+			or want:gsub("%[clone (%.cold)%]", "(%1)"):gsub("std::basic_ostream<.-> >&", "std::ostream&")
+		check("demangle " .. name, (demangled(case[1])), want)
 	end
 	-- Every operator as a template, `int operator==<int, char>(int, char)`, and nothing in it is a name of its own.
 	local codes =
@@ -1864,7 +1953,7 @@ else
 	end
 
 	local spawn, limit, script, both = vim.system, demangle.timeout, nil, true
-	local last = vim.fn.executable("llvm-cxxfilt") == 1 and "llvm-cxxfilt" or "c++filt"
+	local last = llvm and "llvm-cxxfilt" or "c++filt"
 	vim.system = function(cmd, ...)
 		local fake = cmd[4] == "c++filt" or both and cmd[4] == "llvm-cxxfilt"
 		cmd = fake and { "sh", "-c", ('{ %s; } > "$1"'):format(script), cmd[4], cmd[5] } or cmd
@@ -1885,14 +1974,33 @@ else
 	end
 	demangle.timeout = limit
 	-- The first as in `reference temporary #0 for x`, the last two as in `f() requires { {a < b} -> C, D; }`.
-	for _, name in ipairs({ "a #0 b", "a ;b", "x //y", "f() requires {a < b}", "f() requires a, b", "operator x)(" }) do
+	for _, name in ipairs({
+		"a #0 b",
+		"a ;b",
+		"x //y",
+		"f() requires {a < b}",
+		"f() requires a, b",
+		"operator x)(",
+		"decltype ({parm#1}<{parm#2}) lt<int, int>(int, int)",
+		"decltype ((({parm#1}>{parm#2}))+({parm#1}<{parm#2})) ltgt<int, int>(int, int)",
+		"std::enable_if<sizeof (char) < 4, int>::type f2<char>(char)",
+	}) do
 		script = ("printf 'uops\\n%s\\n'"):format(name)
 		check("a C++ name that cannot be found again, " .. name, (demangled({ "_Z1:" })), "_Z1:")
 	end
-	-- As llvm-cxxfilt writes `operator< <foo>`.
-	for _, name in ipairs({ "bool operator<<foo>(foo, foo)", "bool operator<<(anonymous namespace)::T>(foo)" }) do
+	-- The first two are how llvm-cxxfilt writes `operator< <foo>`.
+	for _, name in ipairs({
+		"bool operator<<foo>(foo, foo)",
+		"bool operator<<(anonymous namespace)::T>(foo)",
+		"Foo::operator>>=(int)",
+		"Foo::operator->()",
+		"operator<=>(Foo, Foo)",
+		"f<&(operator>(Foo, Foo))>()",
+		"decltype ({parm#1}->m) arrow<Foo*>(Foo*)",
+		"std::enable_if<(I < 4), int>::type each(int)",
+	}) do
 		script = ("printf 'uops\\n%s\\n'"):format(name)
-		check("a template of operator<, " .. name, (demangled({ "_Z1:" })), name .. ":")
+		check("a C++ name with brackets of its own, " .. name, (demangled({ "_Z1:" })), name .. ":")
 	end
 	script = "exit 3"
 	local kept = vim.api.nvim_create_buf(false, true)
@@ -1917,8 +2025,8 @@ else
 	local text = table.concat(vim.api.nvim_buf_get_lines(kept, 0, -1, false), "\n")
 	check("a failed demangler changes nothing", text, "_Z1gv:\n\tret")
 	both = false
-	if vim.fn.executable("llvm-cxxfilt") == 0 then
-		skip("llvm-cxxfilt")
+	if not (gnu and llvm) then
+		skip("c++filt before llvm-cxxfilt")
 	else
 		for _, command in ipairs({ "cat", "exit 3" }) do
 			script = command

@@ -195,6 +195,7 @@ function M.forget(buf)
 		state[buf].timer:close()
 	end
 	cache[buf], state[buf] = nil, nil
+	labels.forget(buf)
 end
 
 -- Folds the window, rebuilds folds that are older than the text, and otherwise notes which ones the user has open.

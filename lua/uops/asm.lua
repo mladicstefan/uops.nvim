@@ -15,20 +15,31 @@ local ptr = {
 }
 -- shortcut: a prefix alone on a line, as in inline assembly, is not carried to the next line, until timings of such
 -- pairs matter
-M.prefixes = {
+local prefixes = {
 	lock = "LOCK",
 	rep = "REPE",
 	repe = "REPE",
 	repz = "REPE",
 	repne = "REPNE",
 	repnz = "REPNE",
+	xacquire = false,
+	xrelease = false,
 	notrack = false,
 	bnd = false,
 	data16 = false,
-	cs = false,
 	addr32 = false,
-	rex64 = false,
+	cs = false,
+	ds = false,
+	es = false,
+	fs = false,
+	gs = false,
+	ss = false,
 }
+
+--- Whether a word in lower case is a prefix, also one such as `rex.w` or `{evex}`.
+function M.prefixed(word)
+	return prefixes[word] ~= nil or word:find("^rex[%w.]*$") or word:find("^{%w+}$")
+end
 
 local opening = { ["("] = true, ["["] = true, ["<"] = true, ["{"] = true }
 
@@ -172,21 +183,20 @@ function M.plain(text)
 			:gsub("%(anonymous namespace%)", blank)
 			-- The longest operator that a name can go on after: `operator<<char>` is `<` with `<char>`.
 			:gsub(
-				"operator(%p+)( ?)(<?)()",
-				function(run, space, bracket, at)
+				"%f[%w_]operator(%p+)()",
+				function(run, at)
 					for size = 3, 1, -1 do
 						local left = run:sub(size + 1)
-						local ends = left == "" and (space ~= "" or not text:find("^%w", at)) or left:find("^[(<%[@]")
+						local ends = left == "" and not text:find("^%w", at) or left:find("^[(<%[@]")
 						if operators[run:sub(1, size)] and ends then
-							space = left == "" and bracket == "<" and blank(space) or space
-							return blank("operator") .. blank(run:sub(1, size)) .. left .. space .. bracket
+							return blank("operator" .. run:sub(1, size)) .. left
 						end
 					end
 				end
 			)
-			:gsub("operator [%a ]*%[%]", blank)
+			:gsub("%f[%w_]operator [%a ]*%[%]", blank)
 			-- Conversions such as `operator int&()`.
-			:gsub("operator [^()]-[&*]%(%)", blank)
+			:gsub("%f[%w_]operator [^()]-[&*]%(%)", blank)
 			:gsub("%->", blank)
 			-- The crate hash in `core[ca6b92032f8209e6]::ptr`, and the ABI tag in `name[abi:cxx11]()`.
 			:gsub(
@@ -216,7 +226,9 @@ end
 function M.parse(line)
 	-- In column one, a demangled label such as `foo(int):` and an alias such as `f = g` are no instructions. The last step
 	-- drops the bytes that a disassembly can show between the address and the instruction.
-	line = line:lower()
+	-- In lower case the class `Operator` would be the keyword.
+	line = M.plain(line)
+		:lower()
 		:gsub("^(%s*rep%a*);", "%1 ")
 		:gsub("^%s*[#;].*$", "")
 		:gsub("%s+[#;].*$", "")
@@ -225,10 +237,11 @@ function M.parse(line)
 		:gsub("^%S.* = .*$", "")
 		:gsub("^%s*[%w_.$@?]+:", "")
 		:gsub("^%s*%x%x [%x ]*\t", "")
+		:gsub("^%s*{%a[%w{} ]*}%s+", "")
 	local prefix
 	local mnemonic, rest = line:match("^%s*([%a_][%w_.]*)%s*(.-)%s*$")
-	while mnemonic and M.prefixes[mnemonic] ~= nil do
-		prefix = M.prefixes[mnemonic] or prefix
+	while mnemonic and M.prefixed(mnemonic) do
+		prefix = prefixes[mnemonic] or prefix
 		mnemonic, rest = rest:match("^([%a_][%w_.]*)%s*(.*)$")
 	end
 	-- The two headings of a disassembly: `Disassembly of section .text:` and `t.o: file format elf64-x86-64`.
@@ -238,7 +251,6 @@ function M.parse(line)
 	if prefix == "REPE" and (mnemonic:find("^bsf") or mnemonic:find("^ret")) then
 		mnemonic, prefix = mnemonic:gsub("^bsf", "tzcnt"), nil
 	end
-	rest = M.plain(rest)
 	local branch = mnemonic:find("^j") or mnemonic:find("^call") or mnemonic:find("^loop")
 	local syntax = (rest:find("%", 1, true) or rest:sub(1, 1) == "$") and att or intel
 	local ops, zero = {}, false

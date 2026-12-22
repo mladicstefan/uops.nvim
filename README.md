@@ -318,7 +318,10 @@ stay mangled:
   merges, becomes readable, so `:Uops definition` still finds it. GCC's names for a group of
   constructors or destructors, such as `_ZN3FooC5Ei`, stay as they are, because nothing has that name.
 - The contents of strings, and file names.
-- Names with letters outside ASCII, and a few with a constraint such as `requires { a < b; }`.
+- Names with letters outside ASCII.
+- Names with a comparison or shift that leaves a bracket without a partner, such as
+  `std::enable_if<sizeof (char) < 4, int>::type f<char>(char)` or a constraint with
+  `requires { a < b; }`. The plugin could not tell where such a name ends in an operand.
 
 `:Uops asm` keeps its output in `stdpath("cache")/uops-asm`, one file per source file, arguments and
 `demangle` setting. A second run without changes opens that file again and does not demangle it a
@@ -664,6 +667,8 @@ about.
 - `:Uops definition` does not follow `1b` or `1f` when the text does not show which label is meant:
   inside or past a `.macro`, `.rept` or `.if` with a label of that number, and after an `#include`,
   a `#define`, an `#if` or a comment of several lines.
+- In AArch64 code, `:Uops definition` on `csel w0, w1, w2, eq` or `[x0, x1, lsl #2]` goes to a C
+  function called `eq` or `lsl` if the file has one. Registers are not taken for names.
 - When inline assembly puts `lock` on a line of its own, the instruction on the next line shows the
   timings without it.
 - The numbers are per instruction and say nothing about how a whole loop behaves. Use
