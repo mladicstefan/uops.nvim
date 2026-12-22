@@ -6,13 +6,66 @@ function. On an instruction line the hover, `vim.lsp.buf.hover()` on `K`, also s
 instruction costs on your CPU: latency, throughput, micro-op count and port usage from
 [uops.info](https://uops.info). The definition from your language server follows below.
 
-```
-:Uops asm                      build the current Rust or C file and open its assembly
-:Uops asm target/release/app   disassemble a compiled file
-K                              timings and definition of the instruction under the cursor
-:Uops definition               jump to the function or label a call or branch names
-:Uops ai                       send the function under the cursor to an AI command
-```
+## Try it
+
+Run `:checkhealth uops` first. It shows which of the optional tools you have.
+
+1. Build the assembly of the file you are editing. Open a Rust or C file, put the cursor on a
+   line inside a function, and run:
+
+   ```
+   :Uops asm
+   ```
+
+   The assembly opens at the first instruction that came from that line. Ctrl-O returns to the
+   source. A second run without changes reopens the saved result.
+
+2. Choose a target or pass flags. In a crate, words before a `--` go to cargo and words after it
+   go to rustc. For a C file every word goes to `cc`.
+
+   ```
+   :Uops asm --bin server
+   :Uops asm -- -C target-cpu=native
+   :Uops asm -O3 -march=native
+   ```
+
+3. Disassemble a compiled file, or only the functions you name:
+
+   ```
+   :Uops asm target/release/server
+   :Uops asm target/release/server server::handle_request main
+   ```
+
+4. Move between functions. Every assembly buffer opens with one closed fold per function. `zo`
+   opens the fold under the cursor, `zc` closes it, `zR` opens them all and `zM` closes them all.
+
+5. Read the timings. `K` on an instruction shows its latency, throughput, micro-op count and
+   ports on your CPU. `:Uops inline` writes latency and throughput after every instruction, so
+   you can scan a function for its expensive lines.
+
+6. Follow a call or a branch. `:Uops definition` on a `call` or `jmp` line jumps to the label it
+   names and opens that function's fold. `:Uops source` jumps to the source line the instruction
+   came from. Give both a key in `setup()`:
+
+   ```lua
+   require("uops").setup({ source_keymap = "gs", definition_keymap = "gd" })
+   ```
+
+7. Make the names readable. `:Uops asm` already demangles Rust names. In a `.s` file you built
+   some other way, run `:Uops demangle`. One undo restores the mangled names.
+
+8. Ask an AI about the code. `:Uops ai` sends the function under the cursor. With a visual
+   selection it sends only those lines. Words after `ai` replace the default instruction.
+
+   ```
+   :Uops ai
+   :'<,'>Uops ai Why is this loop slow?
+   ```
+
+   The prompt carries the timings, definitions and source lines, and the reply opens in a
+   window. `ai_command = false` copies the prompt to the clipboard instead.
+
+## The hover
 
 The hover on a `movl` line:
 
