@@ -39,33 +39,42 @@ local function files(buf)
 				name = name or rest:match('^"([^"]*)"')
 				name = (dir and name:sub(1, 1) ~= "/") and vim.fs.joinpath(dir, name) or name
 				entry.paths[tonumber(id)] = name and normalize((name:gsub("%z", '"')))
+				-- In DWARF 5, file 0 comes with the directory that the compiler ran in.
+				entry.dir = entry.dir or id == "0" and dir and normalize((dir:gsub("%z", '"'))) or nil
 			end
 		end
 		cache[buf] = entry
 	end
-	return entry.paths
+	return entry.paths, entry.dir
 end
 
--- A relative path means the directory of the assembly file. It stays relative when nothing is there, which leaves it to
--- the current directory.
-local function beside(buf, path)
+-- A relative path means the directory that the compiler ran in, if the assembly names it and the file is there, otherwise
+-- the directory of the assembly file. It stays relative when nothing is there, which leaves it to the current directory.
+local function absolute(buf, path, dir)
+	if not path or path:sub(1, 1) == "/" then
+		return path
+	end
 	local anchor = vim.b[buf].uops_source or vim.api.nvim_buf_get_name(buf)
-	if path and path:sub(1, 1) ~= "/" and anchor ~= "" then
-		local near = normalize(vim.fs.joinpath(vim.fs.dirname(anchor), path))
-		return vim.uv.fs_stat(near) and near or path
+	for _, base in ipairs({ dir or "", anchor ~= "" and vim.fs.dirname(anchor) or "" }) do
+		local full = normalize(vim.fs.joinpath(base, path))
+		-- With `-ffile-prefix-map` the directory can be relative itself.
+		if base:sub(1, 1) == "/" and vim.uv.fs_stat(full) then
+			return full
+		end
 	end
 	return path
 end
 
 function M.locate(buf, row)
-	if not next(files(buf)) then
+	local paths, dir = files(buf)
+	if not next(paths) then
 		return
 	end
 	for at = row, 1, -1 do
 		local line = vim.api.nvim_buf_get_lines(buf, at - 1, at, false)[1]
 		local id, lnum, col = line:match("^%s*%.loc%s+(%d+)%s+(%d+)%s*(%d*)")
 		if id then
-			local path = beside(buf, files(buf)[tonumber(id)])
+			local path = absolute(buf, paths[tonumber(id)], dir)
 			return path and lnum ~= "0" and { path = path, lnum = tonumber(lnum), col = tonumber(col) or 0 } or nil
 		elseif line:find("^%s*%.cfi_endproc") then
 			return
@@ -75,9 +84,12 @@ end
 
 function M.find(buf, path, lnum)
 	path = normalize(path)
-	local ids = {}
-	for id, name in pairs(files(buf)) do
-		ids[id] = name == path or (name:sub(1, 1) ~= "/" and vim.endswith(path, "/" .. name))
+	local ids, real, paths, dir = {}, vim.uv.fs_realpath(path), files(buf)
+	for id, name in pairs(paths) do
+		-- A build system can know the file by another path than the one it was opened with.
+		ids[id] = name == path
+			or (name:sub(1, 1) ~= "/" and vim.endswith(path, "/" .. name))
+			or (real and vim.uv.fs_realpath(absolute(buf, name, dir)) == real)
 	end
 	local nearest, found, pending
 	for row, line in ipairs(vim.api.nvim_buf_get_lines(buf, 0, -1, false)) do

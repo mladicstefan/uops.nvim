@@ -47,6 +47,12 @@ function M.check()
 	else
 		health.warn("rustfilt not found: Rust names stay mangled", "cargo install rustfilt")
 	end
+	local cpp = vim.fn.executable("c++filt") == 1 and "c++filt" or "llvm-cxxfilt"
+	if vim.fn.executable(cpp) == 1 then
+		health.ok(cpp .. " found")
+	else
+		health.warn("c++filt not found: C++ names stay mangled", "Install binutils or LLVM")
+	end
 	if vim.fn.executable("llvm-objdump") == 1 then
 		health.ok("llvm-objdump found")
 	else

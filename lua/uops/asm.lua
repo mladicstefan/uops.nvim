@@ -13,6 +13,8 @@ local ptr = {
 	ymmword = 256,
 	zmmword = 512,
 }
+-- shortcut: a prefix alone on a line, as in inline assembly, is not carried to the next line, until timings of such
+-- pairs matter
 local prefixes = {
 	lock = "LOCK",
 	rep = "REPE",
@@ -20,12 +22,24 @@ local prefixes = {
 	repz = "REPE",
 	repne = "REPNE",
 	repnz = "REPNE",
+	xacquire = false,
+	xrelease = false,
 	notrack = false,
 	bnd = false,
 	data16 = false,
-	cs = false,
 	addr32 = false,
+	cs = false,
+	ds = false,
+	es = false,
+	fs = false,
+	gs = false,
+	ss = false,
 }
+
+--- Whether a word in lower case is a prefix, also one such as `rex.w` or `{evex}`.
+function M.prefixed(word)
+	return prefixes[word] ~= nil or word:find("^rex[%w.]*$") or word:find("^{%w+}$")
+end
 
 local opening = { ["("] = true, ["["] = true, ["<"] = true, ["{"] = true }
 
@@ -106,7 +120,10 @@ local function intel(s, branch)
 		return { kind = "rel" }
 	end
 	local mem = { kind = "mem", width = ptr[s:match("^%a+")], scale = 1 }
-	for sign, term in (s:match("%[(.*)%]") or s):gmatch("([+-]?)%s*([^+-]+)") do
+	-- GCC writes `8[rax]` and `x[rip+16]`.
+	local before, inside = s:match("^(.-)%[(.*)%]")
+	local terms = before and inside .. "+" .. before:gsub("^.*ptr%s+", "") or s
+	for sign, term in terms:gmatch("([+-]?)%s*([^+-]+)") do
 		term = vim.trim(term)
 		local a, b = term:match("^(%w+)%s*%*%s*(%w+)$")
 		if a then
@@ -135,7 +152,7 @@ local function split(rest)
 			end
 		elseif opening[char] then
 			depth = depth + 1
-		elseif rest:sub(at - 1, at) ~= "->" then
+		else
 			depth = math.max(depth - 1, 0)
 		end
 	end
@@ -143,21 +160,87 @@ local function split(rest)
 	return parts
 end
 
+function M.blank(text)
+	return ("_"):rep(#text)
+end
+
+local blank = M.blank
+
+local operators = {}
+words = [[+ - * / % ^ & | ~ ! = < > , += -= *= /= %= ^= &= |= << >> <<= >>= == != <= >= <=> && || ++ -- ->* -> () [] ]]
+for name in words:gmatch("%S+") do
+	operators[name] = true
+end
+
+--- An operand as long as the given one, with `_` for the parts of a name that look like the syntax around it: quotes,
+--- operators, parameter lists, and the words behind them that tell `f() const` from `f()`. `<...>` and `{...}` stay.
+function M.plain(text)
+	return (
+		text
+			:gsub("'\\?%p'", blank)
+			:gsub("'lambda%d*'", blank)
+			:gsub('"[^"]*"', blank)
+			:gsub("%(anonymous namespace%)", blank)
+			-- The longest operator that a name can go on after: `operator<<char>` is `<` with `<char>`.
+			:gsub(
+				"%f[%w_]operator(%p+)()",
+				function(run, at)
+					for size = 3, 1, -1 do
+						local left = run:sub(size + 1)
+						local ends = left == "" and not text:find("^%w", at) or left:find("^[(<%[@]")
+						if operators[run:sub(1, size)] and ends then
+							return blank("operator" .. run:sub(1, size)) .. left
+						end
+					end
+				end
+			)
+			:gsub("%f[%w_]operator [%a ]*%[%]", blank)
+			-- Conversions such as `operator int&()`.
+			:gsub("%f[%w_]operator [^()]-[&*]%(%)", blank)
+			:gsub("%->", blank)
+			-- The crate hash in `core[ca6b92032f8209e6]::ptr`, and the ABI tag in `name[abi:cxx11]()`.
+			:gsub(
+				"%[%x+%]::",
+				blank
+			)
+			:gsub("%[abi:[%w_]+%]", blank)
+			:gsub("[%w_>%])}<]%b()", function(list)
+				-- `x(%rip)`, `x(,%rax,4)` and `%st(1)` are operands.
+				return not list:find("^.%(%s*[%%,%d]") and list:sub(1, 1) .. blank(list:sub(2)) or nil
+			end)
+			:gsub("_ const%f[%W]", blank)
+			:gsub("_ volatile%f[%W]", blank)
+			:gsub("_ &&?", blank)
+			:gsub("_ requires ", blank)
+			-- GNU and LLVM demanglers write `f.cold` as `f() [clone .cold]` and `f() (.cold)`.
+			:gsub(
+				" %[clone [%w_.]+%]",
+				blank
+			)
+			:gsub(" %(%.[%w_.]+%)", blank)
+			:gsub("%l for ", blank)
+			:gsub("thunk to ", blank)
+	)
+end
+
 function M.parse(line)
-	-- Demangled names: first the crate hash in `core[ca6b92032f8209e6]::ptr`, then the `(` in `split::<'('>`.
-	-- The last step drops the bytes that a disassembly can show between the address and the instruction.
-	line = line:lower()
-		:gsub("%[%x+%]::", "::")
-		:gsub("'[%(%)%[%]<>{},%%]'", "'_'")
+	-- In column one, a demangled label such as `foo(int):` and an alias such as `f = g` are no instructions. The last step
+	-- drops the bytes that a disassembly can show between the address and the instruction.
+	-- In lower case the class `Operator` would be the keyword.
+	line = M.plain(line)
+		:lower()
 		:gsub("^(%s*rep%a*);", "%1 ")
 		:gsub("^%s*[#;].*$", "")
 		:gsub("%s+[#;].*$", "")
 		:gsub("%s*//.*$", "")
+		:gsub("^%S.*:%s*$", "")
+		:gsub("^%S.* = .*$", "")
 		:gsub("^%s*[%w_.$@?]+:", "")
 		:gsub("^%s*%x%x [%x ]*\t", "")
+		:gsub("^%s*{%a[%w{} ]*}%s+", "")
 	local prefix
 	local mnemonic, rest = line:match("^%s*([%a_][%w_.]*)%s*(.-)%s*$")
-	while mnemonic and prefixes[mnemonic] ~= nil do
+	while mnemonic and M.prefixed(mnemonic) do
 		prefix = prefixes[mnemonic] or prefix
 		mnemonic, rest = rest:match("^([%a_][%w_.]*)%s*(.*)$")
 	end
