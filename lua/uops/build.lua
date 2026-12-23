@@ -1,3 +1,4 @@
+local compiler = require("uops.compiler")
 local demangle = require("uops.demangle")
 local source = require("uops.source")
 local tree = require("uops.tree")
@@ -76,12 +77,17 @@ local function guess(path, words)
 end
 
 --- The compiler writes to `out`, and without cargo the files it read to `out .. ".d"`. A crate can be built without
---- `out`; the assembly is then next to cargo's own output. `alone`: leave a crate above the file out of it.
-function M.command(path, args, out, alone)
+--- `out`; the assembly is then next to cargo's own output. `alone`: leave a crate above the file out of it. `ft`: the
+--- buffer's filetype, because the name `a.h` does not say whether it is C or C++. Returns the command, the crate, the
+--- directory to build C and C++ in, and what `compiler.find` has to tell. Without a command the second value may say why.
+function M.command(path, args, out, alone, ft)
 	local lang = path ~= "" and vim.filetype.match({ filename = path })
+	if (lang == "c" or lang == "cpp") and (ft == "c" or ft == "cpp") then
+		lang = ft
+	end
 	local root = lang == "rust" and not alone and vim.fs.root(path, "Cargo.toml") or nil
 	local before, after, toolchain = split(args)
-	local cmd
+	local cmd, dir, about
 	if root then
 		local profile = option(before, { "--release", "-r", "--profile" })
 		cmd = {
@@ -105,10 +111,24 @@ function M.command(path, args, out, alone)
 			words,
 			path,
 		}
-	elseif lang == "c" then
-		cmd = { { "cc", "-O2", "-g1", "-S", "-o", out, "-MMD", "-MF", out .. ".d" }, args, path }
+	elseif lang == "c" or lang == "cpp" then
+		local words, file
+		words, file, dir, about = compiler.find(path, lang)
+		if not words then
+			return nil, file
+		end
+		-- zig 0.18-dev writes no assembly when it is asked for a dependency file.
+		-- shortcut: zig compiles an unchanged file every time, add the file when it writes both.
+		local zig = vim.iter(words):any(function(word)
+			return vim.fs.basename(word) == "zig"
+		end)
+		-- DWARF 5 names the directory that relative paths start from. With -gsplit-dwarf clang would replace the project's
+		-- .dwo file. gcc warns that a precompiled header was made without debug info, which -Werror makes an error.
+		local ours = { "-S", "-o", out, "-gdwarf-5", "-g1", "-gno-split-dwarf", "-Wno-invalid-pch" }
+		-- With LTO `-S` writes bytecode or LLVM IR.
+		cmd = { words, ours, zig and {} or { "-MD", "-MF", out .. ".d" }, args, "-fno-lto", file }
 	end
-	return cmd and vim.iter(cmd):flatten(math.huge):totable(), root
+	return cmd and vim.iter(cmd):flatten(math.huge):totable(), root, dir, about
 end
 
 function M.strip(text)
@@ -134,13 +154,56 @@ function M.strip(text)
 	return table.concat(kept):sub(2)
 end
 
+local function shorten(text, room)
+	local count = vim.fn.strcharlen(text)
+	local short, keep = text, count - 1
+	while keep > 0 and vim.fn.strdisplaywidth(short) > room do
+		local tail = math.floor(keep / 2)
+		short = vim.fn.strcharpart(text, 0, keep - tail) .. "…" .. vim.fn.strcharpart(text, count - tail)
+		keep = keep - 1
+	end
+	return short
+end
+
+-- A message that does not fit the command line makes Neovim wait for ENTER, and the build waits with it. The `paths` in
+-- the text give way first, down to 10 cells each, then its end: without its middle it can say something else. A command
+-- to type is never cut, so tell it after the result is open.
+local function fit(text, paths)
+	local command = text:find(":Uops asm", 1, true) or text:find("cargo install", 1, true)
+	for _, path in ipairs(paths or {}) do
+		local first, last = text:find(path, 1, true)
+		local over = vim.fn.strdisplaywidth(text) - vim.v.echospace
+		if first and over > 0 and first < (command or math.huge) then
+			local short = shorten(path, math.max(vim.fn.strdisplaywidth(path) - over, 10))
+			text = text:sub(1, first - 1) .. short .. text:sub(last + 1)
+		end
+	end
+	local fits = command or vim.fn.strdisplaywidth(text) <= vim.v.echospace
+	return fits and text or vim.fn.printf("%." .. vim.v.echospace - 1 .. "S…", text)
+end
+
+-- One message when all of it fits, otherwise one each, which leaves the last one on the screen. The redraw makes each
+-- replace the one before it, because two messages of one command make Neovim wait for ENTER as well.
+local function tell(notes, paths, level)
+	local all = "uops: " .. table.concat(notes, "; ")
+	local fits = vim.fn.strdisplaywidth(all) <= vim.v.echospace
+	for _, note in ipairs(fits and { all } or notes) do
+		vim.cmd.redraw()
+		vim.notify(fits and note or fit("uops: " .. note, paths), level)
+	end
+end
+
+local function ignored(about)
+	return about.ignored and ("ignored %s: it belongs to another user"):format(about.ignored)
+end
+
 local function attempt(action)
 	local ok, err = pcall(action)
 	if not ok then
 		running = false
 		err = vim.split(tostring(err), "\n")[1]
 		err = err:match("E%d+: .*") or err:gsub("^.-:%d+: ", "")
-		vim.notify("uops: " .. err, vim.log.levels.ERROR)
+		vim.notify(fit("uops: " .. err), vim.log.levels.ERROR)
 	end
 end
 
@@ -297,8 +360,8 @@ local function changed(paths, time)
 end
 
 -- Whether `out` and the files it was made from are what they were then. `inputs` says which files those must be.
--- shortcut: a new rustfilt or C compiler is not noticed for a lone file, nor is a variable that `env!` reads. Compare
--- them too if that bites.
+-- shortcut: a new version of a demangler or a C compiler is not noticed for a lone file, nor is a variable that `env!`
+-- reads. Compare them too if that bites.
 local function fresh(out, inputs)
 	local lines = vim.fn.filereadable(out .. ".from") == 1 and vim.fn.readfile(out .. ".from") or {}
 	if #lines < 2 or lines[#lines] ~= stamp(out) or (inputs and #inputs ~= #lines - 1) then
@@ -313,27 +376,42 @@ local function fresh(out, inputs)
 	return true
 end
 
--- The files a compiler's dependency file names: `out: a.c b.h`, with `\ ` for a space and `\` before a line break.
-local function dependencies(file)
+-- The files a compiler's dependency file names: `out: a.c b.h`, with `\ ` for a space and `\` before a line break. For C,
+-- `cmd` ran in `dir`: a `\#` stands for `#` and `$$` for `$`, relative paths start at `dir`, and the response files,
+-- `@FILE`, belong to them.
+local function dependencies(file, cmd, dir)
 	local rule = (read(file) or ""):gsub("\\\n", " "):match("^[^\n]-:%s([^\n]*)") or ""
 	local paths = {}
 	for word in rule:gsub("\\ ", "\0"):gmatch("%S+") do
 		paths[#paths + 1] = word:gsub("%z", " ")
 	end
-	return paths
+	if not cmd or not paths[1] then
+		return paths
+	end
+	for i, path in ipairs(paths) do
+		paths[i] = path:gsub("\\#", "#"):gsub("%$%$", "$")
+	end
+	for _, word in ipairs(cmd) do
+		paths[#paths + 1] = word:match("^@(.+)")
+	end
+	return vim.tbl_map(function(path)
+		return vim.startswith(path, "/") and path or vim.fs.joinpath(dir, path)
+	end, paths)
 end
 
+-- What was said about a missing demangler. Once is enough.
+local told = {}
+
+-- Calls `cb` with the text, whether another run cannot do better, and what to tell. A demangler that is not installed is
+-- no reason to build again, because the name of the output changes when it is.
 local function names(text, cb)
 	demangle.lines(vim.split(text, "\n", { plain = true }), function(lines, err, missing)
+		local why = err and not told[err] and err or nil
 		if err then
-			local notify, level = vim.notify, vim.log.levels.ERROR
-			if missing then
-				notify, level = vim.notify_once, vim.log.levels.WARN
-			end
-			notify("uops: " .. err, level)
+			told[err] = missing
 		end
 		attempt(function()
-			cb(table.concat(lines, "\n"), not err)
+			cb(table.concat(lines, "\n"), not err or missing, why)
 		end)
 	end)
 end
@@ -392,31 +470,40 @@ local function reason(path, lines, lnum, root, args, words, others, files)
 	local typed, profile = option(before, { "--profile", "--release", "-r" })
 	local foreign = files[1] and not vim.list_contains(files, vim.uv.fs_realpath(path))
 	-- shortcut: three names, enough for a message; cargo lists the rest.
-	local try = table.concat(vim.list_slice(others or {}, 1, 3), ", :Uops asm ")
-	try = try ~= "" and ", maybe in :Uops asm " .. try or ""
+	local try = table.concat(vim.list_slice(others or {}, 1, 3), " or ")
+	try = try ~= "" and ":Uops asm " .. try or nil
 	-- A module of tests is in no other build, but a target that the user named can be the wrong one.
 	if foreign and (not test or not others) then
-		return vim.fs.basename(path) .. " is not a file of this target" .. try
+		return vim.fs.basename(path) .. " is not a file of this target" .. (try and ", try " .. try or "")
 	elseif test and not option(before, { "--test", "--bench" }) and profile ~= "bench" and profile ~= "test" then
 		if root and typed then
-			return "test code needs --profile bench and no other profile"
+			return "test code needs :Uops asm --profile bench, no other profile"
 		end
 		local flag = root and "--profile bench" or "--test"
 		return "test code needs " .. table.concat({ ":Uops asm", flag, unpack(args) }, " ")
 	elseif not first or not others and not files[1] then
 		return
 	end
-	local generic = "generic code needs a caller" .. try
+	local generic = try and "generic, maybe " .. try or "generic code needs a caller"
 	if vim.list_contains(words, "link-dead-code") then
 		return generic
 	end
 	local command = vim.list_extend({ ":Uops asm" }, args)
 	command[#command + 1] = root and not vim.list_contains(args, "--") and "--" or nil
-	return "unused or inlined code needs " .. table.concat(command, " ") .. " -C link-dead-code; " .. generic
+	return "unused or inlined, try " .. table.concat(command, " ") .. " -C link-dead-code; " .. generic
 end
 
--- `why`: gives the reason that a line of a Rust file has no instruction, from the lines of the file.
-local function show(win, out, path, lnum, why)
+-- Why a line has no instruction in the assembly of a C or C++ file, which is the current buffer.
+local function lack(about)
+	return about.source and (about.header and "built from " or "flags of ") .. about.source
+		or #tree.functions(0) == 0 and "the file has no code"
+		or vim.fn.search([[^\s*\.loc\s]], "nw") == 0 and "built without line tables"
+end
+
+-- `why`: gives the reason that a line of a Rust file has no instruction, from the lines of the file. `notes`: what else
+-- to tell, `cached` when no "building…" said what `about` says.
+local function show(win, out, path, lnum, why, notes, about)
+	local missing
 	enter(win, out, function()
 		vim.b.uops_source = path
 		local buf, rust = vim.api.nvim_get_current_buf(), vim.filetype.match({ filename = path }) == "rust"
@@ -428,14 +515,23 @@ local function show(win, out, path, lnum, why)
 		local lines = rust and vim.split(read(path) or "", "\n") or {}
 		-- Often the next line that has an instruction is one of the same function.
 		if not row or lnum < (around(lines, at.lnum) or at.lnum) then
-			local reason = rust and why(lines)
-			local text = ("uops: no instruction maps to line %d"):format(lnum)
+			local reason = rust and why(lines) or not rust and lack(about)
+			missing = ("no code for line %d"):format(lnum)
 				.. (row and (", showing line %d"):format(at.lnum) or "")
 				.. (reason and (" (%s)"):format(reason) or "")
-			vim.notify(text, vim.log.levels.WARN)
 		end
 		return row
 	end)
+	local level = notes.level or (notes[1] or missing) and vim.log.levels.WARN or vim.log.levels.INFO
+	if notes.cached and about.source and not missing then
+		local built = about.header and "built from %s, the source file closest to this header"
+			or "built with the flags of %s, it has none of its own"
+		table.insert(notes, 1, built:format(about.source))
+	end
+	notes[#notes + 1] = missing
+	if notes[1] then
+		tell(notes, vim.list_extend({ vim.fs.basename(path), about.ignored }, { about.source }), level)
+	end
 end
 
 -- Cargo prints paths relative to this. shortcut: without `layout` a Cargo.lock that a member still has misleads it, ask
@@ -444,8 +540,9 @@ local function workspace(root, layout)
 	return layout and layout.workspace_root or vim.fs.root(root, "Cargo.lock") or root
 end
 
-local function fail(result, tool, root, layout)
-	local lines = root and { ("Entering directory '%s'"):format(workspace(root, layout)) } or {}
+local function fail(result, tool, root, layout, dir, about)
+	dir = root and workspace(root, layout) or dir
+	local lines = dir and { ("Entering directory '%s'"):format(dir) } or {}
 	for message in messages(result.stdout, "compiler-message") do
 		vim.list_extend(lines, vim.split(message.message.rendered, "\n", { trimempty = true }))
 	end
@@ -458,12 +555,13 @@ local function fail(result, tool, root, layout)
 	vim.cmd.copen()
 	vim.api.nvim_set_current_win(win)
 	local why = result.signal ~= 0 and "signal " .. result.signal or "exit code " .. result.code
-	vim.notify(("uops: %s failed (%s)"):format(tool, why), vim.log.levels.ERROR)
+	local notes = vim.list_extend({ ignored(about) }, { ("%s failed (%s)"):format(tool, why) })
+	tell(notes, { tool, about.ignored }, vim.log.levels.ERROR)
 end
 
 local function blocked(tool)
 	if vim.fn.executable(tool) == 0 then
-		vim.notify(("uops: %s not found"):format(tool), vim.log.levels.ERROR)
+		vim.notify(fit(("uops: %s not found"):format(tool), { tool }), vim.log.levels.ERROR)
 		return true
 	elseif running then
 		vim.notify("uops: a build is already running", vim.log.levels.WARN)
@@ -498,9 +596,9 @@ local function ask(root, args, cb)
 end
 
 -- `layout`: what `cargo metadata` said, for the directories cargo works in. Without it cargo is asked only when they are
--- needed. `alone` as for `M.command`.
-local function build(path, args, raw, layout, alone, done)
-	local cmd, root = M.command(path, args, raw, alone)
+-- needed. `alone` and `ft` as for `M.command`.
+local function build(path, args, raw, layout, alone, ft, done)
+	local cmd, root, dir, about = M.command(path, args, raw, alone, ft)
 	local function finish(result)
 		local failed = result.code ~= 0 or result.signal ~= 0
 		local file, several = raw, nil
@@ -515,27 +613,27 @@ local function build(path, args, raw, layout, alone, done)
 		elseif failed then
 			return when_normal(function()
 				running = false
-				fail(result, cmd[1], root, layout)
+				fail(result, cmd[1], root, layout, dir, about or {})
 			end)
 		elseif not file and not several then
 			-- A path cargo has not seen is a new build to it, so this compiles the crate again.
-			return build(path, args, vim.fn.tempname(), layout, alone, done)
+			return build(path, args, vim.fn.tempname(), layout, alone, ft, done)
 		elseif raw and not vim.uv.fs_stat(raw) then
 			file, several = nil, (result.stdout .. result.stderr):find("multiple .s files", 1, true)
 		end
 		if file then
-			done(file)
+			done(file, result.stderr)
 			return raw and vim.uv.fs_unlink(raw)
 		end
 		running = false
 		vim.notify(
-			not several and ("uops: %s wrote no assembly"):format(cmd[1])
-				or "uops: rustc wrote several assembly files (LTO or more than one codegen unit)"
-					.. (root and "; try :Uops asm --config profile.release.lto=false" or ""),
+			not several and fit(("uops: %s wrote no assembly"):format(cmd[1]), { cmd[1] })
+				or root and "uops: several assembly files; try :Uops asm --config profile.release.lto=false"
+				or "uops: rustc wrote several assembly files (LTO or codegen units)",
 			vim.log.levels.ERROR
 		)
 	end
-	start(cmd, { cwd = root, text = true, env = { CARGO_TERM_COLOR = "never" } }, finish)
+	start(cmd, { cwd = root or dir, text = true, env = { CARGO_TERM_COLOR = "never" } }, finish)
 end
 
 local flags = { bin = "--bin", example = "--example", test = "--test", bench = "--bench" }
@@ -615,16 +713,16 @@ local function compiled(word)
 	local path = word and vim.fn.fnamemodify(word, ":p")
 	local stat = path and vim.uv.fs_stat(path)
 	local lang = stat and vim.filetype.match({ filename = path })
-	if stat and stat.type == "file" and lang ~= "rust" and lang ~= "c" then
+	if stat and stat.type == "file" and lang ~= "rust" and lang ~= "c" and lang ~= "cpp" then
 		return path, stat
 	end
 end
 
-local function disassemble(win, path, stat, args, rustnames)
+local function disassemble(win, path, stat, args, readable)
 	local names, typed = vim.list_slice(args, 2), args[1]:gsub(" ", "\\ ")
 	-- The key is the binary's path, size and modification time, the demangling and the functions, so a rebuilt binary
 	-- is disassembled again and an unchanged one opens at once.
-	local key = { stat.size, stat.mtime.sec, stat.mtime.nsec, tostring(rustnames), unpack(names) }
+	local key = { stat.size, stat.mtime.sec, stat.mtime.nsec, tostring(readable), unpack(names) }
 	local out, short = M.output(path, key), vim.fs.basename(path)
 	local function open()
 		when_normal(function()
@@ -646,7 +744,7 @@ local function disassemble(win, path, stat, args, rustnames)
 	elseif blocked("llvm-objdump") then
 		return
 	end
-	local cmd = { "llvm-objdump", "-d", "--no-show-raw-insn", rustnames and "--demangle" or nil }
+	local cmd = { "llvm-objdump", "-d", "--no-show-raw-insn", readable and "--demangle" or nil }
 	for _, name in ipairs(names) do
 		-- The first option splits its value at commas, and the second is new in LLVM.
 		cmd[#cmd + 1] = (name:find(",", 1, true) and "--disassemble=" or "--disassemble-symbols=") .. name
@@ -686,11 +784,7 @@ local function disassemble(win, path, stat, args, rustnames)
 		end
 		local err
 		if size > M.limit then
-			err = ("the disassembly of %s is over %d MB, name the functions you want: :Uops asm %s NAME"):format(
-				short,
-				M.limit / 2 ^ 20,
-				typed
-			)
+			err = ("over %d MB of assembly, name functions: :Uops asm %s NAME"):format(M.limit / 2 ^ 20, typed)
 		elseif result.code ~= 0 or result.signal ~= 0 then
 			err = result.stderr:match("error: ([^\n]*)")
 				or ("llvm-objdump failed (exit code %d, signal %d)"):format(result.code, result.signal)
@@ -702,14 +796,14 @@ local function disassemble(win, path, stat, args, rustnames)
 		end
 		if err then
 			vim.uv.fs_unlink(part)
-			return vim.notify("uops: " .. err, vim.log.levels.ERROR)
+			return vim.notify(fit("uops: " .. err, { path, short }), vim.log.levels.ERROR)
 		end
 		assert(vim.uv.fs_utime(part, stat.mtime.sec, stat.mtime.sec))
 		assert(vim.uv.fs_rename(part, out))
 		open()
 		if #missing > 0 then
 			vim.notify(
-				("uops: no function named %s in %s"):format(table.concat(missing, " or "), short),
+				fit(("uops: no function named %s in %s"):format(table.concat(missing, " or "), short), { short }),
 				vim.log.levels.WARN
 			)
 		end
@@ -726,40 +820,69 @@ local function toolchain()
 	return (vim.env.RUSTUP_TOOLCHAIN or "") .. "\n" .. table.concat(vim.tbl_map(stamp, files), "\n")
 end
 
---- `rustnames`: whether to demangle the output of a Rust file, and the names in a binary.
-function M.run(args, rustnames)
+-- The same for a C file. $CC and compile_commands.json can change the command, $PATH or a link what `cc` is, also behind a
+-- wrapper such as `ccache cc`, and gcc and clang take the variables below from the environment.
+local variables =
+	vim.split("CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH GCC_EXEC_PREFIX COMPILER_PATH SDKROOT CCC_OVERRIDE_OPTIONS", " ")
+local function setup(cmd, dir, raw)
+	local env = vim.inspect(vim.tbl_map(vim.fn.getenv, variables))
+	local tools = {}
+	for _, word in ipairs(cmd) do
+		if vim.startswith(word, "-") then
+			break
+		end
+		tools[#tools + 1] = vim.fn.resolve(vim.fn.exepath(word))
+	end
+	return (table.concat(vim.list_extend({ dir, env, unpack(tools) }, cmd), "\n"):gsub(vim.pesc(raw), ""))
+end
+
+--- `readable`: whether to demangle the names, in the output of a compiler and in a binary.
+function M.run(args, readable)
 	local win, path = vim.api.nvim_get_current_win(), vim.api.nvim_buf_get_name(0)
 	local lnum, modified = vim.api.nvim_win_get_cursor(win)[1], vim.bo.modified
 	local binary, stat = compiled(args[1])
 	if binary then
 		return attempt(function()
 			vim.fn.mkdir(M.dir, "p")
-			disassemble(win, binary, stat, args, rustnames)
+			disassemble(win, binary, stat, args, readable)
 		end)
 	end
 	local word = args[1] or ""
-	if (word:find("^[/.~]") or word:find("^[^-].*/")) and not vim.uv.fs_stat(vim.fn.fnamemodify(word, ":p")) then
-		return vim.notify("uops: no such file: " .. word, vim.log.levels.ERROR)
+	if (word:find("^[/.~]") or word:find("^[^-@].*/")) and not vim.uv.fs_stat(vim.fn.fnamemodify(word, ":p")) then
+		return vim.notify(fit("uops: no such file: " .. word, { word }), vim.log.levels.ERROR)
 	end
 	local raw = vim.fn.tempname()
-	local cmd, root = M.command(path, args, raw)
+	local ft = vim.bo.filetype
+	local cmd, root, dir, about = M.command(path, args, raw, false, ft)
+	about = about or {}
 	local rust = vim.filetype.match({ filename = path }) == "rust"
 	if not cmd then
-		return vim.notify("uops: only Rust and C files can be built", vim.log.levels.WARN)
+		-- `root` is the path of a broken compile_commands.json and what is wrong with it.
+		local text = "uops: " .. (root or "only Rust, C and C++ files can be built")
+		return vim.notify(fit(text, { root and vim.fs.dirname(root) }), vim.log.levels.WARN)
 	elseif not vim.uv.fs_stat(path) then
 		return vim.notify("uops: save the file first, it is not on disk yet", vim.log.levels.WARN)
 	elseif blocked(cmd[1]) then
 		return
 	end
+	dir = dir or vim.uv.cwd()
 	attempt(function()
 		vim.fn.mkdir(M.dir, "p")
 		-- Whether the output was still good and no compiler ran.
 		local function go(words, others, layout, alone)
 			local top = not alone and root or nil
-			local key = rustnames and words or vim.list_extend({ "mangled" }, words)
-			local out = M.output(path, rust and not top and vim.list_extend({ toolchain() }, key) or key)
-			local function open(file)
+			local key = vim.list_extend(readable and demangle.absent() or { "mangled" }, words)
+			local out =
+				M.output(path, top and key or vim.list_extend({ rust and toolchain() or setup(cmd, dir, raw) }, key))
+			-- Without `file` nothing was built.
+			local function open(file, more, level)
 				running = false
+				local notes = { cached = not file, level = level }
+				if not file and modified then
+					notes[1] = "this is the file on disk, without your unsaved changes"
+				end
+				notes[#notes + 1] = ignored(about)
+				vim.list_extend(notes, more or {})
 				show(win, out, path, lnum, function(lines)
 					local files = {}
 					for _, name in ipairs(top and dependencies(file:gsub("%.s$", "") .. ".d") or {}) do
@@ -767,7 +890,7 @@ function M.run(args, rustnames)
 						files[#files + 1] = vim.uv.fs_realpath(at)
 					end
 					return reason(path, lines, lnum, top, args, words, others, files)
-				end)
+				end, notes, about)
 			end
 			-- Cargo knows when nothing changed. A lone file has only the record of what it was built from.
 			if not top and fresh(out) then
@@ -775,32 +898,39 @@ function M.run(args, rustnames)
 				return true
 			end
 			local started = vim.uv.clock_gettime("realtime")
-			local function done(file)
-				local from = top and { file } or dependencies(raw .. ".d")
+			local function done(file, stderr)
+				local from = top and { file } or dependencies(raw .. ".d", not rust and cmd or nil, dir)
 				vim.uv.fs_unlink(raw .. ".d")
 				if top and fresh(out, from) then
 					return when_normal(function()
 						open(file)
 					end)
 				end
-				local current = top or not changed(from, started)
+				-- gcc looks for it beside the output, which is not where the project has it. Without a record the next run
+				-- builds again and says so again.
+				-- shortcut: gcc -w and -Wno-missing-profile hide this, compare the flags if a project uses them.
+				local unprofiled = not rust and stderr:find("missing-profile", 1, true) ~= nil
+				local current = top or not unprofiled and not changed(from, started)
 				local stamps, text = vim.tbl_map(stamp, from), M.strip(assert(read(file)))
-				-- `named`: false when the names were to be demangled and could not be, so the next run tries again.
-				local function finish(final, named)
+				local more = { unprofiled and "gcc did not find the profile, this code is built without it" or nil }
+				-- `named`: false when a demangler failed, so the next run tries again. `why`: what to tell about the names.
+				local function finish(final, named, why)
+					vim.list_extend(more, why and vim.split(why, "; ", { plain = true }) or {})
 					when_normal(function()
 						if save(final, out) and named ~= false and current then
 							remember(out, stamps)
 						end
-						open(file)
+						open(file, more, named == false and vim.log.levels.ERROR or nil)
 					end)
 				end
-				if rustnames and rust then
+				-- Looking for names in each line of C, where there are none, takes 0.4 s in 500,000 lines.
+				if readable and (rust or text:find("_Z", 1, true)) then
 					names(text, finish)
 				else
 					finish(text)
 				end
 			end
-			build(path, words, not top and raw or nil, layout, alone, done)
+			build(path, words, not top and raw or nil, layout, alone, ft, done)
 		end
 		if root and option((split(args)), chooses) then
 			go(args)
@@ -815,17 +945,22 @@ function M.run(args, rustnames)
 				if pick then
 					return go(vim.list_extend(pick, args), others, layout)
 				end
-				vim.notify("uops: building… with rustc alone, which takes no cargo options")
+				tell({ "building… with rustc alone, which takes no cargo options" })
 				go(args, {}, nil, true)
 			end)
 		elseif go(args, {}) then
-			return modified
-				and vim.notify("uops: this is the file on disk, without your unsaved changes", vim.log.levels.WARN)
+			return
+		end
+		if about.database or not modified then
+			local from = about.header and " from %s for this header, in %s"
+				or about.source and " with the flags of %s in %s"
+				or about.database and " with the flags from %s"
+				or ""
+			local text = "building…" .. from:format(about.source or about.database, about.database)
+			tell({ text }, { about.database, about.source })
 		end
 		if modified then
-			vim.notify("uops: building… the file on disk, without your unsaved changes", vim.log.levels.WARN)
-		else
-			vim.notify("uops: building…")
+			tell({ "building… the file on disk, without your unsaved changes" }, {}, vim.log.levels.WARN)
 		end
 	end)
 end

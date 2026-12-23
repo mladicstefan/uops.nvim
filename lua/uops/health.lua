@@ -35,7 +35,13 @@ function M.check()
 	health.info(("%d cached file(s) in %s%s"):format(cached, dir, cached == 0 and ", fetched on first use" or ""))
 
 	health.start("uops: assembly from source")
-	for tool, builds in pairs({ cargo = "Rust crates", rustc = "Rust files outside a crate", cc = "C files" }) do
+	local default = require("uops.compiler").default
+	for builds, tool in pairs({
+		["Rust crates"] = "cargo",
+		["Rust files outside a crate"] = "rustc",
+		["C files"] = default("c")[1],
+		["C++ files"] = default("cpp")[1],
+	}) do
 		if vim.fn.executable(tool) == 1 then
 			health.ok(tool .. " found")
 		else

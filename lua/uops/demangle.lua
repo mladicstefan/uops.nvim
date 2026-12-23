@@ -171,20 +171,27 @@ local function installed(...)
 	end, { ... })
 end
 
+--- The tools that are not installed.
+function M.absent()
+	return vim.tbl_filter(function(tool)
+		return vim.fn.executable(tool) == 0
+	end, { "rustfilt", "c++filt", "llvm-cxxfilt" })
+end
+
 --- Calls `cb` with the lines with readable names, as many as were given. When some had to stay mangled because a tool
---- failed, a reason follows, and true if the tool is not installed.
+--- failed, a reason follows, and true if no tool failed and one is not installed.
 function M.lines(old, cb)
 	local found, starts = collect(old)
 	local rust, cpp = installed("rustfilt"), installed("c++filt", "llvm-cxxfilt")
-	local errors, missing, map, rows = {}, false, {}, nil
+	local errors, missing, map, rows = {}, true, {}, nil
 	local function report(err, absent)
-		errors[#errors + 1], missing = err, missing or absent
+		errors[#errors + 1], missing = err, missing and (absent or not err)
 	end
 	if #found.rust > 0 and #rust == 0 then
-		report("rustfilt not found, Rust names stay mangled (cargo install rustfilt)", true)
+		report("no rustfilt, Rust names stay mangled (cargo install rustfilt)", true)
 	end
 	if #found.cpp > 0 and #cpp == 0 then
-		report("c++filt not found, C++ names stay mangled (install binutils or LLVM)", true)
+		report("no c++filt, C++ names stay mangled (install binutils or LLVM)", true)
 	end
 	-- Drops the new names that are not unique.
 	local function finish(clash)
