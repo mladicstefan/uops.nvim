@@ -567,8 +567,7 @@ Another version may differ.
 ### AI commands
 
 The command runs directly, without a shell, in the empty directory `stdpath("cache")/uops-ai`. It
-ends with the reply window or with Neovim, unless Neovim itself is killed with `SIGKILL`. The
-prompt goes to its standard input:
+ends with the reply window or with Neovim. The prompt goes to its standard input:
 
 ```lua
 ai_command = { "some-tool", "--flag" }

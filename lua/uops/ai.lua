@@ -9,17 +9,6 @@ M.argument_limit = 100000
 M.dir = vim.fs.joinpath(vim.fn.stdpath("cache"), "uops-ai")
 
 local reply
--- Process groups that have not ended.
-local running = {}
-
--- A command would outlive Neovim. This also runs on SIGHUP and SIGTERM, but not when Neovim itself is killed (SIGKILL).
-vim.api.nvim_create_autocmd("VimLeavePre", {
-	callback = function()
-		for pid in pairs(running) do
-			vim.uv.kill(-pid, "sigkill")
-		end
-	end,
-})
 
 local rules = [[
 - Use only the material below for what an instruction does, for timings and for the mapping to source lines.
@@ -230,7 +219,7 @@ function M.tell(buf, text)
 end
 
 local function run(buf, command, prompt)
-	local started, done, exited, stderr, proc = false, false, false, "", nil
+	local started, done, exited, stderr, proc, guard = false, false, false, "", nil, nil
 	local name, stdin = command[1], prompt
 	command = vim.tbl_map(function(word)
 		return (word:gsub("{prompt}", function()
@@ -299,7 +288,7 @@ local function run(buf, command, prompt)
 			end),
 		},
 		vim.schedule_wrap(function(result)
-			exited, running[proc.pid] = true, nil
+			exited = true
 			if result.signal ~= 0 then
 				finish("was stopped by signal " .. result.signal)
 			elseif result.code ~= 0 then
@@ -308,15 +297,27 @@ local function run(buf, command, prompt)
 				finish("printed nothing")
 			end
 			done = true
+			if guard then
+				guard:kill("sigkill")
+			end
 		end)
 	)
 	if not ok then
 		return finish("did not start: " .. tostring(result):gsub("^.-:%d+: ", ""))
 	end
-	proc, running[result.pid] = result, true
+	proc = result
 	vim.defer_fn(function()
 		finish(("did not finish within %g seconds"):format(M.timeout / 1000))
 	end, M.timeout)
+	-- Ends the command with Neovim. VimLeavePre would not do: Neovim skips it when it ends during another autocommand.
+	-- shortcut: a SIGKILL just before this line leaves the command running, until `vim.system` can pass on more pipes
+	-- Without /bin/sh the command still runs, and then only ends with the reply window.
+	local guarded, sh = pcall(
+		vim.system,
+		{ "/bin/sh", "-c", "read _; kill -9 -" .. proc.pid },
+		{ stdin = true, detach = true }
+	)
+	guard = guarded and sh or nil
 end
 
 --- Sends the prompt to `command` and its output to the reply buffer. With `command = false` it goes to the clipboard.
