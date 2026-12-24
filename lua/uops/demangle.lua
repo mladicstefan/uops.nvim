@@ -136,8 +136,8 @@ local function usable(name)
 	if name:find(" #", 1, true) or name:find(" ;", 1, true) or name:find("//", 1, true) then
 		return false
 	end
-	-- `plain` drops the brackets of operators, but takes seconds for all names of a very large file.
-	return paired(name) or paired(asm.plain(name))
+	-- `plain` drops the brackets of operators, which can pair by accident. For all names of a large file it takes seconds.
+	return not name:find("operator", 1, true) and paired(name) or paired(asm.plain(name))
 end
 
 -- Adds the new text of each word to `map`. Each tool gets the names that the ones before it did not know or failed on.

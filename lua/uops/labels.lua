@@ -197,14 +197,14 @@ local depths = { ["<"] = 1, ["{"] = 1, [">"] = -1, ["}"] = -1 }
 -- The AArch64 instructions whose last operand is a label.
 local labelled = { b = true, bl = true, cbz = true, cbnz = true, tbz = true, tbnz = true, adr = true, adrp = true }
 
--- Whether a word is syntax here, although a symbol can have that name: `%eax`, a register of AArch64, or `xword ptr`,
--- the words that Clang writes and leaves without quotes as the name of a symbol.
+-- Whether a word is syntax here, although a symbol can have that name: `%eax`, a register of AArch64, or `byte ptr`,
+-- because not every compiler puts a symbol with such a name in quotes.
 -- shortcut: `eq` and `lsl` in AArch64 operands still count as names, until C code with such functions matters
 local function keyword(buf, line, before, word, after)
 	if word:lower() == "ptr" then
 		return before:lower():find("word $") or before:lower():find("byte $")
-	elseif word:lower() == "xword" then
-		return after:lower():find("^ ptr ")
+	elseif (word:lower():find("word$") or word:lower():find("byte$")) and after:lower():find("^ ptr%f[^%w_]") then
+		return true
 	elseif before:find("%%$") then
 		return true
 	elseif before:find(":$") or not (word:find("^[bdhpqsvwxz]%d%d?$") or word == "sp") then

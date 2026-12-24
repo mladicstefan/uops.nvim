@@ -567,6 +567,29 @@ local intel = numeral("symbol called like a word of Intel syntax", {
 	"PTR:",
 }, { [13] = 11, [1] = 11, [2] = 3, [4] = 11, [5] = false, [7] = 3, [8] = 3, [9] = 6, [10] = 12 })
 check("reference beside `ptr`", labels.reference(intel, 1, "eax, dword ptr [rip + counter]"), "counter")
+-- The size of an operand is no symbol, and a symbol called like one is. The cursor can be anywhere on the line.
+for size in ("byte word dword fword qword mmword tbyte xword oword xmmword ymmword zmmword"):gmatch("%a+") do
+	local sized = vim.api.nvim_create_buf(false, true)
+	for text, want in pairs({
+		["\tcmp\tbyte ptr [rip + counter], 0"] = 3,
+		["\tcmp\tbyte ptr[rip + counter], 0"] = 3,
+		["\tcmp\tBYTE PTR counter[rip], 0"] = 3,
+		["\tmov\teax, offset byte"] = 2,
+		["\tcall\tbyte"] = 2,
+		["\tlea\trax, byte[rip]"] = 2,
+		["\tmov\trax, qword ptr byte[rip]"] = 2,
+		["\tmov\trax, qword ptr [rip + byte]"] = 2,
+		["\tmov\tbyte ptr byte[rip], 1"] = 2,
+	}) do
+		text = text:gsub("byte", size):gsub("BYTE", size:upper())
+		vim.api.nvim_buf_set_lines(sized, 0, -1, false, { text, size .. ":", "counter:" })
+		local seen = {}
+		for col = 1, #text do
+			seen[labels.target(sized, 1, col) or 0] = true
+		end
+		check("symbol called like a size," .. text, vim.inspect(vim.tbl_keys(seen)), ("{ %d }"):format(want))
+	end
+end
 numeral("symbol called like a register", {
 	"\taddl\t%eax, counter(%rip)",
 	"\tmovl\teax(%rip), %ecx",
@@ -1754,6 +1777,8 @@ else
 	-- Every function gets another name, and the tree remembers the open ones by name.
 	vim.cmd("normal! zE")
 	tree.apply(0, true)
+	-- With filetype detection the tree was there already, and `apply` opens the function under the cursor.
+	vim.cmd("normal! zM")
 	vim.cmd("5foldopen")
 	tree.apply(0)
 	for _, step in ipairs({ { "demangled", "Uops demangle" }, { "mangled again", "silent undo" } }) do
@@ -1984,6 +2009,7 @@ else
 		"f() requires a, b",
 		"operator x)(",
 		"decltype ({parm#1}<{parm#2}) lt<int, int>(int, int)",
+		"bool Q<&n::operator<>::operator><V<int> >(V<int>)",
 		"decltype ((({parm#1}>{parm#2}))+({parm#1}<{parm#2})) ltgt<int, int>(int, int)",
 		"std::enable_if<sizeof (char) < 4, int>::type f2<char>(char)",
 	}) do
@@ -2869,10 +2895,12 @@ else
 		again = select(2, assemble(whole, 3, nil, true))
 	end) .. tostring(again ~= out), "1true")
 	uops.setup({ demangle = true })
-	local limit = demangle.timeout
-	demangle.timeout = 1
+	local spawn = vim.system
+	vim.system = function(cmd, ...)
+		return spawn(cmd[1] == "rustfilt" and { "sh", "-c", "exit 3" } or cmd, ...)
+	end
 	local mangled = assemble(whole, 3)
-	demangle.timeout = limit
+	vim.system = spawn
 	check(
 		"names that could not be demangled are tried again",
 		assemble(whole, 3, nil, true) ~= mangled,
@@ -4791,7 +4819,7 @@ ask("11Uops ai", "partial")
 vim.api.nvim_win_close(replies()[1], true)
 check("closing the ai window stops the command", dies(), true)
 
--- Neovim takes the command with it, also one that ignores SIGTERM.
+-- Neovim takes the command with it, also one that ignores SIGTERM. During an autocommand it leaves without VimLeavePre.
 local leave = write(
 	"leave.lua",
 	([[
@@ -4804,6 +4832,7 @@ local leave = write(
 	vim.bo.filetype = "asm"
 	require("uops.data").get = function(_, parse, cb) cb(parse("")) end
 	vim.cmd("11Uops ai")
+	vim.api.nvim_create_autocmd("VimEnter", { callback = function() vim.wait(30000) end })
 	]]):format(vim.o.rtp:match("^[^,]+"), tmp, ai.dir, pid_file, att_file)
 )
 for _, how in ipairs({ "sighup", "sigterm", "qa!" }) do
